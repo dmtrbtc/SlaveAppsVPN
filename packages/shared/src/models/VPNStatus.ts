@@ -30,6 +30,7 @@ export interface VPNStatus {
   countryCode: string | null
   connectedAt: number | null
   lastError: string | null
+  networkRecovery?: 'waiting' | 'reconnecting' | null
   activeProxy?: string     // name of currently selected proxy in Mihomo
   engineHealthScore?: number  // 0-100 composite health
 }

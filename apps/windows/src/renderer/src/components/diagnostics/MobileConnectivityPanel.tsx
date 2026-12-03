@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { CapacitorHttp, Capacitor } from '@capacitor/core'
 import { Wifi, Loader2, Globe2, Server, CheckCircle2, XCircle, MapPin } from 'lucide-react'
+import { vpnApi } from '../../lib/api'
 import { IS_MOBILE } from '../../lib/platform'
 import { Button } from '../ui/button'
 import { InfoTile } from '../ui/info-tile'
@@ -12,6 +13,7 @@ interface CheckResult {
   colo?: string
   latencyMs?: number | null
   error?: string
+  nodeProbe?: { name: string; ok: boolean }
   checkedAt: number
 }
 
@@ -36,13 +38,16 @@ function parseTrace(text: string): { ip?: string; country?: string; colo?: strin
   return out
 }
 
-/**
- * Mobile connectivity diagnostics — NON-NATIVE (CapacitorHttp), works without the
- * VPN core. Reports the current exit IP + country (via Cloudflare trace) and a
- * 204 reachability+latency probe. When connected, the request egresses through
- * the tunnel → shows the VPN exit, confirming the VPN actually works and where it
- * exits. Android-only (desktop has the full connectivity panel).
- */
+async function probeActiveNode(): Promise<CheckResult['nodeProbe']> {
+  const before = await vpnApi.getStatus()
+  const name = before.activeProxy
+  if (before.state !== 'connected' || !name) return undefined
+  const probe = await vpnApi.testDelay({ name, url: 'https://www.gstatic.com/generate_204', timeout: 8000 })
+  const after = await vpnApi.getStatus()
+  if (!probe || after.state !== 'connected' || after.activeProxy !== name) return undefined
+  return { name, ok: probe.delay > 0 }
+}
+
 export function MobileConnectivityPanel() {
   const [result, setResult] = useState<CheckResult | null>(null)
   const [running, setRunning] = useState(false)
@@ -53,24 +58,27 @@ export function MobileConnectivityPanel() {
     if (running) return
     setRunning(true)
     try {
+      const nodeCheck = probeActiveNode().catch(() => undefined)
       // 204 reachability + latency
       let latencyMs: number | null = null
       const t0 = performance.now()
       try {
         const r = await httpGet('https://www.gstatic.com/generate_204', 8000)
-        if (r.status === 204 || (r.status >= 200 && r.status < 400)) latencyMs = Math.round(performance.now() - t0)
+        if (r.status === 204) latencyMs = Math.round(performance.now() - t0)
       } catch { latencyMs = null }
 
       // exit IP + country (Cloudflare trace)
       let ip: string | undefined, country: string | undefined, colo: string | undefined
       try {
         const tr = await httpGet('https://1.1.1.1/cdn-cgi/trace', 8000)
-        const p = parseTrace(tr.text)
+        const p = parseTrace(tr.status === 200 ? tr.text : '')
         ip = p.ip; country = p.country; colo = p.colo
       } catch { /* ignore */ }
 
       const ok = latencyMs !== null || !!ip
+      const nodeProbe = await nodeCheck
       setResult({
+        ...(nodeProbe ? { nodeProbe } : {}),
         ok,
         ...(ip ? { ip } : {}),
         ...(country ? { country } : {}),
@@ -103,6 +111,11 @@ export function MobileConnectivityPanel() {
             {result.ok ? <CheckCircle2 className="h-4 w-4" /> : <XCircle className="h-4 w-4" />}
             <span className="text-[12px] font-medium">{result.ok ? 'Сеть доступна' : (result.error ?? 'Нет соединения')}</span>
           </div>
+          {result.nodeProbe && (
+            <p className="text-[12px] text-text-primary">
+              {result.nodeProbe.ok ? 'HTTPS через узел прошёл' : 'HTTPS через узел не подтверждён'} · {result.nodeProbe.name}
+            </p>
+          )}
           <div className="grid grid-cols-2 gap-2">
             <InfoTile icon={<Globe2 className="h-3.5 w-3.5" />} label="Внешний IP" value={result.ip ?? '—'} />
             <InfoTile icon={<MapPin className="h-3.5 w-3.5" />} label="Страна / colo" value={[result.country, result.colo].filter(Boolean).join(' / ') || '—'} />
@@ -110,7 +123,7 @@ export function MobileConnectivityPanel() {
             <InfoTile icon={<Wifi className="h-3.5 w-3.5" />} label="Проверено" value={new Date(result.checkedAt).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' })} />
           </div>
           <p className="text-[10px] text-text-muted">
-            Если VPN подключён, IP и страна показывают точку выхода туннеля.
+            Внешний IP показывает маршрут запроса приложения с учётом правил VPN.
           </p>
         </div>
       )}

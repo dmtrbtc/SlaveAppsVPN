@@ -1,16 +1,13 @@
 import { NavLink } from 'react-router-dom'
-import { Power, Server, Layers, Route, Shield, Activity, Settings } from 'lucide-react'
+import { Power, Server, Layers, Settings } from 'lucide-react'
 import { cn } from '../../lib/utils'
 
-// Aurora Android bottom tab bar — 7 tabs (07-SCREENS-ANDROID.md). Routes are
+// Aurora Android bottom tab bar — 4 tabs (07-SCREENS-ANDROID.md). Routes are
 // unchanged; only the icons/labels/active style match the spec.
 const NAV_ITEMS = [
   { to: '/dashboard',     icon: Power,    label: 'Главная' },
   { to: '/servers',       icon: Server,   label: 'Серверы' },
   { to: '/subscriptions', icon: Layers,   label: 'Подписки' },
-  { to: '/routing',       icon: Route,    label: 'Маршрут' },
-  { to: '/dns',           icon: Shield,   label: 'DNS' },
-  { to: '/diagnostics',   icon: Activity, label: 'Диагн.' },
   { to: '/settings',      icon: Settings, label: 'Ещё' },
 ] as const
 
@@ -44,7 +41,7 @@ export function MobileNav() {
                 </span>
                 <span
                   className={cn(
-                    'max-w-full truncate text-[10px] leading-none transition-colors',
+                    'max-w-full truncate text-[12px] leading-none transition-colors',
                     isActive ? 'font-semibold text-accent' : 'font-medium text-text-muted',
                   )}
                 >

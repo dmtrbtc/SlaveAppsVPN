@@ -1,6 +1,8 @@
 package com.slavevpn.plugin
 
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -92,7 +94,11 @@ class NetworkHandoverStateTest {
 
         state.update(null)
         assertFalse(state.needsRecovery())
+        assertEquals("waiting", state.recoveryPhase())
         state.update("wifi")
         assertTrue(state.needsRecovery())
+        assertEquals("reconnecting", state.recoveryPhase())
+        state.connected(state.snapshot())
+        assertNull(state.recoveryPhase())
     }
 }

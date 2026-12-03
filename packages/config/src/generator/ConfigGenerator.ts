@@ -177,6 +177,14 @@ export function generateMihomoConfig(ctx: ConfigGenerationContext): string {
   })
   profile.proxies = applyRealityCompatibility(rotatedProxies, ctx.realityCompatibilityNode)
 
+  for (const proxy of profile.proxies) {
+    delete proxy['slave-xray-vision']
+    if (ctx.embeddedFinalMask &&
+        proxy.type === 'vless' && proxy['reality-opts'] &&
+        (proxy.flow === 'xtls-rprx-vision' || (proxy.network === 'xhttp' && !proxy.flow)) &&
+        ctx.realityCompatibilityNode !== proxy.name) proxy['slave-xray-vision'] = true
+  }
+
   const proxyNames = profile.proxies.map((p) => p.name)
 
   const managedGroups: ParsedProxyGroup[] = [

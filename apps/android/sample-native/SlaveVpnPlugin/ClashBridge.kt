@@ -1,9 +1,12 @@
 package com.slavevpn.plugin
 
+import android.net.Network
+import android.os.ParcelFileDescriptor
 import android.util.Log
 import com.slavevpn.clash.clashbox.Clashbox
 import com.slavevpn.clash.clashbox.LogHandler
 import com.slavevpn.clash.clashbox.Protector
+import com.slavevpn.clash.clashbox.ProbeResultHandler
 
 /**
  * Thin Kotlin wrapper around the mihomo (Clash.Meta) core via gomobile bindings
@@ -47,31 +50,36 @@ object ClashBridge {
         resolveXrayHost: ((String) -> String)? = null,
         onLog: (String, String) -> Unit,
     ) {
-        if (running) {
-            Log.w(TAG, "start called while running — stopping previous")
-            stop()
-        }
-        Clashbox.setProtector(object : Protector {
-            override fun protect(fd: Long): Boolean = protect(fd.toInt())
-        })
-        Clashbox.startLogForward(object : LogHandler {
-            override fun log(level: String, message: String) = onLog(level, message)
-        })
-        try {
-            if (resolveXrayHost != null && configYaml.contains("slave-xray-finalmask:")) {
-                installXrayResolver(resolveXrayHost)
+        cancelOfflineProbe()
+        synchronized(this) {
+            if (running) {
+                Log.w(TAG, "start called while running — stopping previous")
+                stop()
             }
-            Clashbox.start(configYaml) // throws on parse/apply failure
-            selectionState.reset()
-            running = true
-        } catch (e: Exception) {
-            // StartLogForward launches a native goroutine before parsing. Stop it
-            // when parsing fails or every Retry leaks another forwarder.
-            try { Clashbox.stopLogForward() } catch (_: Exception) { }
-            throw e
+            Clashbox.setProtector(object : Protector {
+                override fun protect(fd: Long): Boolean = protect(fd.toInt())
+            })
+            Clashbox.startLogForward(object : LogHandler {
+                override fun log(level: String, message: String) = onLog(level, message)
+            })
+            try {
+                if (resolveXrayHost != null && (configYaml.contains("slave-xray-finalmask:") || configYaml.contains("slave-xray-vision:"))) {
+                    installXrayResolver(resolveXrayHost)
+                }
+                Clashbox.start(configYaml) // throws on parse/apply failure
+                selectionState.reset()
+                running = true
+            } catch (e: Exception) {
+                // StartLogForward launches a native goroutine before parsing. Stop it
+                // when parsing fails or every Retry leaks another forwarder.
+                try { Clashbox.stopLogForward() } catch (_: Exception) { }
+                throw e
+            }
+            Log.i(TAG, "mihomo started")
         }
-        Log.i(TAG, "mihomo started")
     }
+
+    fun cancelOfflineProbe() = Clashbox.cancelOfflineProbe()
 
     private fun installXrayResolver(resolve: (String) -> String) {
         // The regular AAR does not export the experimental Xray interface.
@@ -88,6 +96,7 @@ object ClashBridge {
         Clashbox::class.java.getMethod("setXrayResolver", type).invoke(null, callback)
     }
 
+    @Synchronized
     fun stop() {
         if (!running) return
         running = false
@@ -98,6 +107,29 @@ object ClashBridge {
             Log.i(TAG, "mihomo stopped")
         } catch (e: Exception) {
             Log.w(TAG, "stop() error", e)
+        }
+    }
+
+    @Synchronized
+    fun probeOffline(config: String, network: Network, handler: ProbeResultHandler) {
+        check(!running) { "VPN core is already running" }
+        if (config.contains("slave-xray-finalmask:") || config.contains("slave-xray-vision:")) {
+            installXrayResolver { host ->
+                runCatching { network.getAllByName(host).firstOrNull()?.hostAddress.orEmpty() }
+                    .getOrDefault("")
+            }
+        }
+        try {
+            Clashbox.probeOffline(config, object : Protector {
+                override fun protect(fd: Long): Boolean = runCatching {
+                    ParcelFileDescriptor.fromFd(fd.toInt()).use { network.bindSocket(it.fileDescriptor) }
+                }.isSuccess
+            }, handler)
+        } finally {
+            // Drop the probing network reference. The VPN installs its own resolver on start.
+            if (config.contains("slave-xray-finalmask:") || config.contains("slave-xray-vision:")) {
+                installXrayResolver { "" }
+            }
         }
     }
 

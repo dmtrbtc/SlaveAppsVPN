@@ -107,7 +107,7 @@ export const useVpnStore = create<VpnStore>()(
     disconnect: async () => {
       const state = get().status.state
       if (state === 'disconnecting' || state === 'disconnected') return
-      set(s => ({ status: { ...s.status, state: 'disconnecting' } }))
+      set(s => ({ status: { ...s.status, state: 'disconnecting', networkRecovery: null } }))
       try {
         await vpnApi.disconnect()
       } catch (err) {

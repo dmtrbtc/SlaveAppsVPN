@@ -2,9 +2,9 @@ import { useEffect, useMemo, useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { useNavigate } from 'react-router-dom'
 import {
-  RefreshCw, Plus, Trash2, ToggleLeft, ToggleRight, X, Link as LinkIcon,
-  KeyRound, ScanLine, AlertCircle, Loader2, Edit3, Check, CircleUser, ChevronRight,
-  ArrowUp, ArrowDown,
+  RefreshCw, Plus, ToggleLeft, ToggleRight, X, Link as LinkIcon,
+  KeyRound, ScanLine, AlertCircle, Loader2, Check, CircleUser, ChevronRight,
+  MoreHorizontal,
 } from 'lucide-react'
 import { Badge } from '../components/ui/badge'
 import { Button } from '../components/ui/button'
@@ -101,6 +101,7 @@ function EntryRow({
 }) {
   const { update, remove, refresh, pending } = useSubscriptionsStore()
   const { notify } = useUIStore()
+  const [actionsOpen, setActionsOpen] = useState(false)
   const [renaming, setRenaming] = useState(false)
   const [nameDraft, setNameDraft] = useState(entry.name)
 
@@ -156,9 +157,11 @@ function EntryRow({
       <div className="flex items-start gap-3">
         <button
           type="button"
+          aria-label={`Включить подписку ${entry.name}`}
+          aria-pressed={entry.enabled}
           onClick={handleToggle}
           disabled={isPending}
-          className="shrink-0 text-text-muted hover:text-accent transition-colors mt-0.5"
+          className="flex h-11 w-11 shrink-0 items-center justify-center text-text-muted hover:text-accent"
         >
           {entry.enabled
             ? <ToggleRight className="h-5 w-5 text-accent" />
@@ -172,6 +175,7 @@ function EntryRow({
               <>
                 <input
                   type="text"
+                  aria-label="Название подписки"
                   value={nameDraft}
                   onChange={e => setNameDraft(e.target.value)}
                   onKeyDown={e => {
@@ -181,19 +185,13 @@ function EntryRow({
                   autoFocus
                   className="bg-bg-secondary border border-border rounded px-2 py-0.5 text-[13px] text-text-primary flex-1"
                 />
-                <button onClick={() => void handleRename()} className="text-accent">
+                <button aria-label="Сохранить название" onClick={() => void handleRename()} className="p-3 text-accent">
                   <Check className="h-3.5 w-3.5" />
                 </button>
               </>
             ) : (
               <>
                 <span className="text-[13px] font-semibold text-text-primary truncate">{entry.name}</span>
-                <button
-                  onClick={() => { setRenaming(true); setNameDraft(entry.name) }}
-                  className="text-text-muted hover:text-text-secondary shrink-0"
-                >
-                  <Edit3 className="h-3 w-3" />
-                </button>
               </>
             )}
             <Badge tone={TYPE_TONES[entry.type]} className="text-[9px] shrink-0">
@@ -222,44 +220,37 @@ function EntryRow({
 
         {/* Actions */}
         <div className="flex items-center gap-1 shrink-0">
-          <button
-            onClick={() => onMove(-1)}
-            disabled={isPending || position === 0}
-            className="p-1.5 rounded-md text-text-muted hover:text-accent hover:bg-bg-secondary disabled:opacity-30 transition-colors"
-            title="Повысить приоритет"
-          >
-            <ArrowUp className="h-3.5 w-3.5" />
-          </button>
-          <button
-            onClick={() => onMove(1)}
-            disabled={isPending || position === total - 1}
-            className="p-1.5 rounded-md text-text-muted hover:text-accent hover:bg-bg-secondary disabled:opacity-30 transition-colors"
-            title="Понизить приоритет"
-          >
-            <ArrowDown className="h-3.5 w-3.5" />
-          </button>
-          <button
-            onClick={() => void handleRefresh()}
-            disabled={isPending}
-            className="p-1.5 rounded-md text-text-muted hover:text-text-secondary hover:bg-bg-secondary disabled:opacity-50 transition-colors"
-            title="Обновить сейчас"
-          >
-            {isPending
-              ? <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              : <RefreshCw className="h-3.5 w-3.5" />}
-          </button>
-          <button
-            onClick={() => void handleRemove()}
-            disabled={isPending}
-            className="p-1.5 rounded-md text-text-muted hover:text-error hover:bg-error/5 disabled:opacity-50 transition-colors"
-            title="Удалить"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-          </button>
+          <Button size="sm" variant="ghost" className="h-11" disabled={isPending} onClick={() => void handleRefresh()}>
+            <RefreshCw className={cn('h-4 w-4', isPending && 'animate-spin')} />
+            Обновить
+          </Button>
+          <Button size="icon" variant="ghost" className="h-11 w-11" aria-label={`Действия с подпиской ${entry.name}`}
+            aria-expanded={actionsOpen} onClick={() => setActionsOpen(open => !open)}>
+            <MoreHorizontal className="h-5 w-5" />
+          </Button>
         </div>
       </div>
 
+      {actionsOpen && (
+        <div className="grid gap-1 border-t border-border pt-2">
+          <Button variant="ghost" className="justify-start" onClick={() => { setNameDraft(entry.name); setRenaming(true); setActionsOpen(false) }}>Переименовать</Button>
+          <Button variant="ghost" className="justify-start" disabled={isPending || position === 0} onClick={() => onMove(-1)}>Повысить приоритет</Button>
+          <Button variant="ghost" className="justify-start" disabled={isPending || position === total - 1} onClick={() => onMove(1)}>Понизить приоритет</Button>
+          <Button variant="ghost" className="justify-start text-error" disabled={isPending} onClick={() => void handleRemove()}>Удалить подписку</Button>
+        </div>
+      )}
+
       {/* Auto-update picker */}
+      {IS_MOBILE ? (
+        <label className="flex items-center justify-between gap-2 text-xs text-text-muted">
+          Автообновление
+          <select className="h-10 rounded border border-border bg-bg-secondary px-2 text-text-primary"
+            disabled={isPending} value={entry.autoUpdateMinutes}
+            onChange={event => handleAutoUpdate(Number(event.target.value) as SubscriptionAutoUpdate)}>
+            {AUTO_UPDATE_OPTIONS.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+          </select>
+        </label>
+      ) : (
       <div className="flex items-center gap-2 pl-8">
         <span className="text-[10px] uppercase tracking-wide text-text-muted">Автообновление</span>
         <div className="flex flex-wrap gap-1">
@@ -281,6 +272,7 @@ function EntryRow({
           ))}
         </div>
       </div>
+      )}
     </div>
   )
 }
@@ -357,7 +349,7 @@ function AddSubscriptionModal({ open, onClose }: { open: boolean; onClose: () =>
           >
             <div className="flex items-center justify-between border-b border-border px-5 py-3">
               <span className="text-[14px] font-semibold text-text-primary">Добавить подписку</span>
-              <button onClick={onClose} className="text-text-muted hover:text-text-secondary">
+              <button aria-label="Закрыть" onClick={onClose} className="text-text-muted hover:text-text-secondary">
                 <X className="h-4 w-4" />
               </button>
             </div>

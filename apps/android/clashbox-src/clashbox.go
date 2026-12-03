@@ -16,10 +16,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/netip"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/adapter/outboundgroup"
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/dialer"
@@ -279,6 +282,119 @@ func UpdateRuleProviders() string {
 		return "[]"
 	}
 	return string(b)
+}
+
+// ProbeResultHandler receives one URL test result per leaf in the profile.
+type ProbeResultHandler interface {
+	IsActive() bool
+	Result(name string, delay int)
+}
+
+var offlineProbe struct {
+	sync.Mutex
+	cancel context.CancelFunc
+}
+
+// CancelOfflineProbe interrupts in-flight requests before VPN startup or a network switch.
+func CancelOfflineProbe() {
+	offlineProbe.Lock()
+	defer offlineProbe.Unlock()
+	if offlineProbe.cancel != nil {
+		offlineProbe.cancel()
+	}
+}
+
+// ProbeOffline checks a compiled profile without applying a tunnel config.
+func ProbeOffline(configContent string, protector Protector, handler ProbeResultHandler) error {
+	if protector == nil || handler == nil {
+		return fmt.Errorf("offline probe callbacks unavailable")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	offlineProbe.Lock()
+	if offlineProbe.cancel != nil {
+		offlineProbe.Unlock()
+		cancel()
+		return fmt.Errorf("offline probe already running")
+	}
+	offlineProbe.cancel = cancel
+	offlineProbe.Unlock()
+	defer func() {
+		cancel()
+		offlineProbe.Lock()
+		offlineProbe.cancel = nil
+		offlineProbe.Unlock()
+	}()
+	if !handler.IsActive() {
+		return fmt.Errorf("offline probe canceled")
+	}
+	raw, err := config.UnmarshalRawConfig([]byte(configContent))
+	if err != nil {
+		return fmt.Errorf("invalid offline probe profile")
+	}
+
+	dialer.DefaultSocketHook = func(_, address string, conn syscall.RawConn) error {
+		host, _, _ := net.SplitHostPort(address)
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			// The Xray bridge runs on the app's authenticated local loopback.
+			return nil
+		}
+		bound := false
+		if err := conn.Control(func(fd uintptr) { bound = protector.Protect(int(fd)) }); err != nil {
+			return err
+		}
+		if !bound {
+			return fmt.Errorf("offline probe network unavailable")
+		}
+		return nil
+	}
+	defer func() { dialer.DefaultSocketHook = nil }()
+	xrayStarted, err := prepareFinalMask(raw.Proxy, protector)
+	if err != nil {
+		return err
+	}
+	if xrayStarted {
+		defer stopXray()
+	}
+
+	const url = "https://www.gstatic.com/generate_204"
+	expected, _ := utils.NewUnsignedRanges[uint16]("204")
+	jobs := make(chan map[string]any)
+	var workers sync.WaitGroup
+	for range 4 {
+		workers.Go(func() {
+			for proxy := range jobs {
+				name, _ := proxy["name"].(string)
+				if name == "" || ctx.Err() != nil || !handler.IsActive() {
+					continue
+				}
+				switch proxy["type"] {
+				case "direct", "reject", "reject-drop", "compatible", "pass", "dns":
+					continue
+				}
+				delay := -1
+				if p, err := adapter.ParseProxy(proxy); err == nil {
+					deadline, done := context.WithTimeout(ctx, 5*time.Second)
+					if ms, err := p.URLTest(deadline, url, expected); err == nil && p.AliveForTestUrl(url) {
+						delay = int(ms)
+					}
+					done()
+					_ = p.Close()
+				}
+				if ctx.Err() == nil && handler.IsActive() {
+					handler.Result(name, delay)
+				}
+			}
+		})
+	}
+	for _, proxy := range raw.Proxy {
+		jobs <- proxy
+	}
+	close(jobs)
+	workers.Wait()
+	if ctx.Err() != nil || !handler.IsActive() {
+		return fmt.Errorf("offline probe canceled")
+	}
+	return nil
 }
 
 // TestDelay measures the latency (ms) of a single proxy via an URL test (same

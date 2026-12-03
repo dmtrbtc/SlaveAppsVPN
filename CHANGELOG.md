@@ -4,6 +4,10 @@ All notable changes to SLAVE VPN are documented here.
 
 ## [Unreleased]
 
+## [0.3.1-dev.5] — 2026-12-03
+
+- Improved Android navigation, subscription management, availability checks and VPN recovery feedback.
+
 ## [0.3.1-dev.3] — 2026-11-22
 
 ### Fixed

@@ -6,7 +6,7 @@ import {
   Trash2, Edit3, Server, Clock, Cpu, Bot, ChevronRight,
   RotateCw, Loader2,
 } from 'lucide-react'
-import { useNavigate } from 'react-router-dom'
+import { Link as RouterLink, useNavigate } from 'react-router-dom'
 import { Button } from '../components/ui/button'
 import { Badge } from '../components/ui/badge'
 import { Section } from '../components/ui/section'
@@ -596,10 +596,24 @@ export function SettingsPage() {
   return (
     <div className="flex h-full flex-col overflow-y-auto bg-bg-base">
       <div className="px-6 py-4 border-b border-border">
-        <h2 className="text-[15px] font-semibold text-text-primary">Настройки</h2>
+        <h2 className="text-[15px] font-semibold text-text-primary">{IS_MOBILE ? 'Ещё' : 'Настройки'}</h2>
       </div>
 
       <div className="flex flex-col gap-5 px-6 py-5">
+
+        {IS_MOBILE && (
+          <nav aria-label="Сеть и диагностика" className="divide-y divide-border rounded-lg border border-border bg-bg-primary">
+            {([
+              ['/routing', 'Маршрутизация'],
+              ['/dns', 'DNS'],
+              ['/diagnostics', 'Диагностика'],
+            ] as const).map(([to, label]) => (
+              <RouterLink key={to} to={to} className="flex min-h-12 items-center justify-between px-4 text-sm">
+                {label}<ChevronRight aria-hidden="true" className="h-4 w-4 text-text-muted" />
+              </RouterLink>
+            ))}
+          </nav>
+        )}
 
         {/* Personal cabinet lives in the Подписки tab */}
         <Section label="Личный кабинет" icon={<User className="h-3.5 w-3.5" />}>

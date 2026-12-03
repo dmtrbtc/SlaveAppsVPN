@@ -37,6 +37,30 @@ const base = {
   apiSecret: 'test-secret',
 }
 
+const yaml = createRequire(require.resolve('@slave-vpn/config'))('js-yaml')
+
+test('Android keeps ordinary DNS on the chosen provider and adds its alternate for node hostnames', async () => {
+  for (const vpnMode of ['full', 'bypass']) {
+    const { config } = await compileAndroidEngineConfig({ ...base, vpnMode })
+    const { dns } = yaml.load(config)
+    assert.deepEqual(dns.nameserver, ['https://8.8.8.8/dns-query'])
+    const nodeDns = ['https://8.8.8.8/dns-query', 'https://8.8.4.4/dns-query']
+    assert.deepEqual(dns['proxy-server-nameserver'], nodeDns)
+    assert.deepEqual(dns['nameserver-policy']['+.node.example.com'], nodeDns)
+  }
+})
+
+test('Android respects explicit resolver choices for proxy hostnames', async () => {
+  const endpoint = 'https://dns.example.org/dns-query'
+  for (const input of [
+    { dohProvider: { id: 'custom', customUrl: endpoint } },
+    { customDnsProfile: { customResolvers: [{ id: 'local', url: endpoint, type: 'doh' }] } },
+  ]) {
+    const { config } = await compileAndroidEngineConfig({ ...base, ...input })
+    assert.deepEqual(yaml.load(config).dns['proxy-server-nameserver'], [endpoint])
+  }
+})
+
 test('Android passes explicit node compatibility to the shared compiler and restores pqv', async () => {
   const input = { ...base, proxies: [{ ...proxy, securityType: 'reality', extra: {
     ...proxy.extra, servername: 'cover.invalid', flow: 'xtls-rprx-vision',
@@ -264,4 +288,32 @@ test('typed Android provider owns platform-source collection before compilation'
   assert.match(result.config, /secret: provider-secret/)
   assert.equal(result.proxyCount, 1)
   assert.ok(result.warnings.includes('cached subscription used'))
+})
+
+test('embedded Android engine owns Vision dispatch and preserves per-node compatibility mode', async () => {
+  const vision = { ...proxy, securityType: 'reality', extra: { ...proxy.extra,
+    flow: 'xtls-rprx-vision', servername: 'example.invalid',
+    'reality-opts': { 'public-key': 'synthetic', 'short-id': 'abcd' },
+    'slave-xray-vision': true,
+  } }
+  for (const [embeddedFinalMask, realityCompatibilityNode, expected] of [
+    [true, null, true], [false, null, undefined], [true, 'node-a', undefined],
+  ] as const) {
+    const { config } = await compileAndroidEngineConfig({
+      ...base, proxies: [vision], embeddedFinalMask, realityCompatibilityNode,
+    })
+    assert.equal(yaml.load(config).proxies[0]['slave-xray-vision'], expected)
+  }
+})
+
+test('embedded Android engine dispatches XHTTP REALITY without Vision flow', async () => {
+  const xhttp = { ...proxy, securityType: 'reality', network: 'xhttp', extra: { ...proxy.extra,
+    network: 'xhttp', servername: 'example.invalid',
+    'xhttp-opts': { path: '/test', mode: 'auto' },
+    'reality-opts': { 'public-key': 'synthetic', 'short-id': 'abcd' },
+  } }
+  const { config } = await compileAndroidEngineConfig({
+    ...base, proxies: [xhttp], embeddedFinalMask: true,
+  })
+  assert.equal(yaml.load(config).proxies[0]['slave-xray-vision'], true)
 })

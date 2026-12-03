@@ -4,6 +4,8 @@ import { classifyProxyFailure } from '../src/diagnostics/classifyProxyFailure.ts
 
 const cases = [
   ['context deadline exceeded', 'timeout'],
+  ['connect error: all DNS requests failed: context deadline exceeded', 'dns'],
+  ['net/http: TLS handshake timeout', 'tls'],
   ['connect: network is unreachable', 'network_unreachable'],
   ['read: connection reset by peer', 'connection_reset'],
   ['Selector update error: proxy not exist', 'selector'],

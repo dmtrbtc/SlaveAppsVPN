@@ -490,7 +490,7 @@ export interface ServerLatencyPayload {
   proxyName: string            // matches Server.name / ProxyEntry.name
   latencyMs: number | null     // null = failed
   success: boolean
-  score: number                // 0-100 health score
+  score?: number               // 0-100 health score, when available
 }
 
 // ─── Connectivity snapshot ───────────────────────────────────────────────────
@@ -1203,6 +1203,7 @@ export interface SlaveVPNBridge {
     onUpdateProgress: (callback: (payload: UpdateProgressPayload) => void) => () => void
     onNotification: (callback: (payload: NotificationPayload) => void) => () => void
     onServerLatency: (callback: (payload: ServerLatencyPayload) => void) => () => void
+    onServerProbeNetworkChanged?: (callback: () => void) => () => void
     onBalancerState: (callback: (state: BalancerState) => void) => () => void
     onProxyChanged: (callback: (proxyName: string) => void) => () => void
     onSubscriptionsChanged: (callback: (entries: SubscriptionEntry[]) => void) => () => void

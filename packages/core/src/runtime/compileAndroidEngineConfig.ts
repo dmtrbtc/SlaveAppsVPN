@@ -5,7 +5,7 @@ import {
 } from '@slave-vpn/config'
 import { applyAndroidDnsPolicy } from '@slave-vpn/dns'
 import type { VPNMode } from '@slave-vpn/shared'
-import { resolveDohUrl, type DohProviderSetting } from '../dns/dohProviders.js'
+import { DOH_PROVIDERS, resolveDohUrl, type DohProviderSetting } from '../dns/dohProviders.js'
 import { resolveDnsProfile } from '../dns/resolveDnsProfile.js'
 import type { DnsPresetName, DnsProfileConfig, DnsStrategyName } from '../dns/types.js'
 import { resolveRoutingPolicyForMode } from '../routing/composeRoutingPolicy.js'
@@ -129,6 +129,10 @@ export async function compileAndroidEngineConfig(
   )
   const hasCustomResolvers = (input.customDnsProfile?.customResolvers?.length ?? 0) > 0
 
+  const nodeDohAlternate = !hasCustomResolvers && input.dnsPreset !== 'custom' && input.dohProvider?.id !== 'custom'
+    ? DOH_PROVIDERS.find(provider => provider.doh === dohUrl)?.alternateDoh
+    : undefined
+
   const generatorSettings: GeneratorSettings = {
     // SlaveVpnService injects the Android TUN fd block natively.
     tunEnabled: false,
@@ -171,6 +175,7 @@ export async function compileAndroidEngineConfig(
     apiPort: 9090,
     apiSecret: input.apiSecret,
     dnsProfile: applyAndroidDnsPolicy(sharedDnsProfile, {
+      ...(nodeDohAlternate ? { nodeDohAlternate } : {}),
       nodeDomainSuffixes,
       ruDirectDns:
         input.vpnMode === 'bypass' ||

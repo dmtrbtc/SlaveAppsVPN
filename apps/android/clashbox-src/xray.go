@@ -65,12 +65,91 @@ func resolveXrayUpstream(outbound, stream map[string]any) error {
 	return nil
 }
 
+func realityOutbound(p map[string]any) map[string]any {
+	network, flow := p["network"], p["flow"]
+	xhttp := network == "xhttp"
+	vision := (network == nil || network == "tcp") && flow == "xtls-rprx-vision"
+	if p["type"] != "vless" || p["tls"] != true || (!vision && !(xhttp && (flow == nil || flow == ""))) {
+		return nil
+	}
+	for k := range p {
+		switch k {
+		case "type", "tls", "flow", "uuid", "udp", "name", "server", "port", "servername", "network", "reality-opts", "client-fingerprint", "slave-source", "slave-xray-vision":
+		case "packet-encoding":
+			if !xhttp || p[k] != "xudp" {
+				return nil
+			}
+		case "xhttp-opts":
+			if !xhttp {
+				return nil
+			}
+		default:
+			return nil
+		}
+	}
+	o, _ := p["reality-opts"].(map[string]any)
+	for k := range o {
+		switch k {
+		case "public-key", "short-id", "spider-x", "mldsa65-verify", "support-x25519mlkem768":
+		case "fragment-client-hello":
+			if !xhttp || o[k] != false {
+				return nil
+			}
+		default:
+			return nil
+		}
+	}
+	key, _ := o["public-key"].(string)
+	sni, _ := p["servername"].(string)
+	if key == "" || sni == "" || (!xhttp && o["support-x25519mlkem768"] == false) {
+		return nil
+	}
+	r := map[string]any{"password": key, "serverName": sni}
+	for src, dst := range map[string]string{"short-id": "shortId", "spider-x": "spiderX", "mldsa65-verify": "mldsa65Verify"} {
+		if v, ok := o[src]; ok {
+			r[dst] = v
+		}
+	}
+	if fp, ok := p["client-fingerprint"].(string); ok {
+		r["fingerprint"] = fp
+	}
+	stream := map[string]any{"network": "tcp", "security": "reality", "realitySettings": r}
+	user := map[string]any{"id": p["uuid"], "encryption": "none"}
+	if xhttp {
+		options, _ := p["xhttp-opts"].(map[string]any)
+		for k, value := range options {
+			_, text := value.(string)
+			if !text || (k != "path" && k != "mode" && k != "host") {
+				return nil
+			}
+		}
+		switch options["mode"] {
+		case nil, "", "auto", "packet-up", "stream-up", "stream-one":
+		default:
+			return nil
+		}
+		stream["network"], stream["xhttpSettings"] = "xhttp", options
+	} else {
+		user["flow"] = flow
+	}
+	node := map[string]any{"address": p["server"], "port": p["port"], "users": []any{user}}
+	return map[string]any{"protocol": "vless", "settings": map[string]any{"vnext": []any{node}}, "streamSettings": stream}
+}
+
 func prepareFinalMask(proxies []map[string]any, protector Protector) (bool, error) {
 	var inbounds, outbounds, rules []map[string]any
 	for _, proxy := range proxies {
 		value, exists := proxy[finalMaskOutbound]
+		converted := false
 		if !exists {
-			continue
+			if proxy["slave-xray-vision"] != true {
+				continue
+			}
+			v := realityOutbound(proxy)
+			if v == nil {
+				continue
+			}
+			value, converted = v, true
 		}
 		outbound, ok := value.(map[string]any)
 		if !ok {
@@ -81,13 +160,16 @@ func prepareFinalMask(proxies []map[string]any, protector Protector) (bool, erro
 		tcp, _ := mask["tcp"].([]any)
 		sockopt, _ := stream["sockopt"].(map[string]any)
 		network, security := stream["network"], stream["security"]
-		if outbound["protocol"] != "vless" || len(tcp) == 0 ||
-			(network != nil && network != "raw" && network != "tcp") ||
+		if outbound["protocol"] != "vless" || (!converted && len(tcp) == 0) ||
+			(network != nil && network != "raw" && network != "tcp" && !(converted && network == "xhttp")) ||
 			(security != nil && security != "none" && security != "tls" && security != "reality") ||
 			outbound["proxySettings"] != nil || sockopt["dialerProxy"] != nil {
 			return false, errors.New("FinalMask requires a standalone VLESS/TCP outbound")
 		}
 		if err := resolveXrayUpstream(outbound, stream); err != nil {
+			if converted {
+				continue
+			}
 			return false, err
 		}
 		listener, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -102,17 +184,18 @@ func prepareFinalMask(proxies []map[string]any, protector Protector) (bool, erro
 		}
 		password := base64.RawURLEncoding.EncodeToString(secret)
 		name := proxy["name"]
+		udp := converted && proxy["udp"] == true
 		inboundTag, outboundTag := "in-"+password, "out-"+password
 		outbound["tag"] = outboundTag
 		inbounds = append(inbounds, map[string]any{
 			"tag": inboundTag, "listen": "127.0.0.1", "port": port, "protocol": "socks",
-			"settings": map[string]any{"auth": "password", "accounts": []map[string]string{{"user": "slave", "pass": password}}},
+			"settings": map[string]any{"auth": "password", "udp": udp, "accounts": []map[string]string{{"user": "slave", "pass": password}}},
 		})
 		outbounds = append(outbounds, outbound)
 		rules = append(rules, map[string]any{"type": "field", "inboundTag": []string{inboundTag}, "outboundTag": outboundTag})
 		clear(proxy)
 		proxy["name"], proxy["type"], proxy["server"], proxy["port"] = name, "socks5", "127.0.0.1", port
-		proxy["username"], proxy["password"], proxy["udp"] = "slave", password, false
+		proxy["username"], proxy["password"], proxy["udp"] = "slave", password, udp
 	}
 	if len(inbounds) == 0 {
 		return false, nil

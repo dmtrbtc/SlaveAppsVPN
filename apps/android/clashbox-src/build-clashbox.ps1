@@ -185,7 +185,7 @@ try {
       & $GoExe mod edit '-dropreplace=google.golang.org/protobuf'
       if ($LASTEXITCODE -ne 0) { throw 'Unable to select shared protobuf dependency' }
       $Tags += ',xray'
-      $VersionSuffix = '-slave.5-xray'
+      $VersionSuffix = '-slave.7-xray'
       $ExtraLinkFlags = '-checklinkname=0 -extldflags=-Wl,-z,max-page-size=16384 '
     }
     # gomobile requires the matching x/mobile/bind package to be present in the

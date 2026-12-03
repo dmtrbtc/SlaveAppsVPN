@@ -15,6 +15,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageInstaller
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
@@ -38,6 +41,7 @@ import com.getcapacitor.annotation.ActivityCallback
 import com.getcapacitor.annotation.CapacitorPlugin
 import com.getcapacitor.annotation.Permission
 import com.slavevpn.app.R
+import com.slavevpn.clash.clashbox.ProbeResultHandler
 
 @CapacitorPlugin(
     name = "SlaveVpn",
@@ -48,6 +52,45 @@ import com.slavevpn.app.R
     ]
 )
 class SlaveVpnPlugin : Plugin() {
+
+    private val checkingServers = AtomicBoolean(false)
+    private var networkMonitor: ConnectivityManager? = null
+    private val probeNetworkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = onProbeNetworkChanged()
+        override fun onLost(network: Network) = onProbeNetworkChanged()
+    }
+
+    private fun onProbeNetworkChanged() {
+        if (checkingServers.get()) ClashBridge.cancelOfflineProbe()
+        notifyListeners("probeNetworkChanged", JSObject())
+    }
+
+    private val statusReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            notifyListeners("statusChanged", JSObject())
+        }
+    }
+
+    override fun load() {
+        super.load()
+        val manager = context.getSystemService(ConnectivityManager::class.java)
+        if (manager != null) {
+            runCatching { manager.registerDefaultNetworkCallback(probeNetworkCallback) }
+                .onSuccess { networkMonitor = manager }
+        }
+        ContextCompat.registerReceiver(
+            context, statusReceiver, IntentFilter(SlaveVpnService.ACTION_STATUS_CHANGED),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+    }
+
+    override fun handleOnDestroy() {
+        networkMonitor?.let { runCatching { it.unregisterNetworkCallback(probeNetworkCallback) } }
+        networkMonitor = null
+        if (checkingServers.get()) ClashBridge.cancelOfflineProbe()
+        context.unregisterReceiver(statusReceiver)
+        super.handleOnDestroy()
+    }
 
     private val updateInProgress = AtomicBoolean(false)
 
@@ -263,11 +306,14 @@ class SlaveVpnPlugin : Plugin() {
     @PluginMethod
     fun getStatus(call: PluginCall) {
         val state = SlaveVpnService.currentState
+        val recovery = SlaveVpnService.networkRecoveryPhase
+            ?.takeIf { state == "connected" || state == "connecting" }
         // Effective active server (leaf node) read from the mihomo SLAVE-SELECT
         // group, so the UI shows the REAL exit, not a stale model.
         val active = if (ClashBridge.isRunning()) ClashBridge.currentProxy() else ""
         val status = JSObject()
-            .put("state", state)
+            .put("state", if (recovery != null) "reconnecting" else state)
+            .put("networkRecovery", recovery ?: JSObject.NULL)
             .put("embeddedFinalMask", ClashBridge.version().endsWith("-xray"))
             .put("physicalNetwork", SlaveVpnService.currentNetworkTransport)
             .put("nat64Enabled", SlaveVpnService.currentNat64Enabled)
@@ -368,6 +414,38 @@ class SlaveVpnPlugin : Plugin() {
         }
         val json = ClashBridge.updateRuleProviders()
         call.resolve(JSObject().put("providers", json))
+    }
+
+    @PluginMethod
+    fun probeOffline(call: PluginCall) {
+        val config = call.getString("config") ?: return call.reject("Нет профиля для проверки")
+        val manager = context.getSystemService(ConnectivityManager::class.java)
+            ?: return call.reject("Нет доступной сети")
+        val network = manager.activeNetwork ?: return call.reject("Нет доступной сети")
+        if (manager.getNetworkCapabilities(network)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) != true) {
+            return call.reject("Отключите другой VPN для проверки серверов")
+        }
+        if (!checkingServers.compareAndSet(false, true)) return call.reject("Проверка уже запущена")
+
+        Thread {
+            try {
+                ClashBridge.probeOffline(config, network, object : ProbeResultHandler {
+                    override fun isActive(): Boolean = manager.activeNetwork == network
+                    override fun result(name: String, delay: Long) {
+                        if (isActive()) {
+                            notifyListeners("offlineServerLatency", JSObject().put("proxyName", name)
+                                .put("success", delay >= 0).put("latencyMs", delay))
+                        }
+                    }
+                })
+                if (manager.activeNetwork == network) call.resolve()
+                else call.reject("Сеть изменилась во время проверки")
+            } catch (_: Exception) {
+                call.reject("Проверка прервана. Повторите попытку.")
+            } finally {
+                checkingServers.set(false)
+            }
+        }.start()
     }
 
     /** Latency (ms) of a proxy via URL test; -1 on error. */

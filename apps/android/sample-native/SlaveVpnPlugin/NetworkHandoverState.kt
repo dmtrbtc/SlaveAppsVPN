@@ -27,4 +27,11 @@ internal class NetworkHandoverState<T> {
 
     @Synchronized
     fun needsRecovery(): Boolean = usable && revision != connectedRevision
+
+    @Synchronized
+    fun recoveryPhase(): String? = when {
+        revision == connectedRevision -> null
+        usable -> "reconnecting"
+        else -> "waiting"
+    }
 }

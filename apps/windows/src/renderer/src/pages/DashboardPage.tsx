@@ -73,7 +73,7 @@ function StatusBar() {
   const stateLabel =
     state === 'connected'    ? 'Защищено' :
     state === 'connecting'   ? 'Подключение...' :
-    state === 'reconnecting' ? 'Переподключение...' :
+    state === 'reconnecting' ? (status.networkRecovery === 'waiting' ? 'Ожидание сети' : 'Переподключение...') :
     state === 'disconnecting'? 'Отключение...' :
     state === 'error'        ? 'Ошибка' :
     'Не защищено'
@@ -253,11 +253,12 @@ function RightColumn() {
 
 export function DashboardPage() {
   const state = useVpnStore(selectConnectionState)
+  const { networkRecovery } = useVpnStore(selectVpnStatus)
   const connect = useVpnStore(s => s.connect)
   const disconnect = useVpnStore(s => s.disconnect)
 
   const handleToggle = () => {
-    if (state === 'connected') void disconnect()
+    if (state === 'connected' || networkRecovery) void disconnect()
     else if (state === 'disconnected' || state === 'error') void connect()
   }
 
@@ -291,6 +292,7 @@ export function DashboardPage() {
             >
               <AuroraOrb
                 state={state}
+                networkRecovery={networkRecovery}
                 onToggle={handleToggle}
                 size={200}
               />

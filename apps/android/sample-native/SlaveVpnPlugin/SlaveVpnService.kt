@@ -109,6 +109,8 @@ class SlaveVpnService : VpnService() {
         val BRAND_COLOR = 0xFF5B8DEF.toInt()
         const val TUN_MTU      = 9000
 
+        internal const val ACTION_STATUS_CHANGED = "com.slavevpn.plugin.STATUS_CHANGED"
+
         @JvmStatic @Volatile var currentState: String = "disconnected"
             private set
 
@@ -119,6 +121,9 @@ class SlaveVpnService : VpnService() {
             private set
 
         @JvmStatic @Volatile var currentNetworkTransport: String = "none"
+            private set
+
+        @JvmStatic @Volatile var networkRecoveryPhase: String? = null
             private set
 
         @JvmStatic @Volatile var currentNat64Enabled: Boolean = false
@@ -312,6 +317,10 @@ class SlaveVpnService : VpnService() {
         }
     }
 
+    private fun publishStatusChange() {
+        sendBroadcast(Intent(ACTION_STATUS_CHANGED).setPackage(packageName))
+    }
+
     override fun onCreate() {
         super.onCreate()
         // BootReceiver/QS tile can start the service without MainActivity.
@@ -343,6 +352,7 @@ class SlaveVpnService : VpnService() {
                     android.util.Log.e("SlaveVpnService", msg)
                     currentState = "error"
                     currentError = msg
+                    publishStatusChange()
                     appendLog("[service] $msg")
                     setShouldRun(applicationContext, false)
                     stopSelf()
@@ -426,6 +436,7 @@ class SlaveVpnService : VpnService() {
         currentState = "connecting"
         currentError = null  // fresh attempt — clear any prior failure reason
         requestTileUpdate(applicationContext)
+        publishStatusChange()
         appendLog("[service] starting VPN (mihomo)")
 
         startForeground(NOTIF_ID, buildNotification("Подключение..."))
@@ -521,17 +532,23 @@ class SlaveVpnService : VpnService() {
                             ClashBridge.selectProxy(selectedProxy)
                             appendLog("[service] selected proxy: $selectedProxy")
                         } catch (e: Exception) {
-                            appendLog("[service] select proxy failed: ${e.message}")
+                            // Keep only the service TUN when the kill switch
+                            // is enabled. The running core could route via a
+                            // different proxy after rejecting the selection.
+                            ClashBridge.stop()
+                            throw IllegalStateException("Не удалось применить выбранный сервер", e)
                         }
                     }
                     withContext(Dispatchers.Main) {
                         if (!shouldRun(applicationContext)) return@withContext
+                        networkHandover.connected(startNetworkRevision)
+                        networkRecoveryPhase = networkHandover.recoveryPhase()
                         currentState = "connected"
                         currentError = null
                         cacheConfig(applicationContext, configYaml, selectedProxy, splitMode, splitApps)
-                        networkHandover.connected(startNetworkRevision)
                         scheduleNetworkRecovery()
                         requestTileUpdate(applicationContext)
+                        publishStatusChange()
                         appendLog("[service] connected · mihomo ${ClashBridge.version()}")
                         notify("Подключено · mihomo ${ClashBridge.version()}")
                         startTrafficUpdates()
@@ -556,6 +573,7 @@ class SlaveVpnService : VpnService() {
                         currentState = "error"
                         currentError = "mihomo: $msg"
                         requestTileUpdate(applicationContext)
+                        publishStatusChange()
                         appendLog("[service] mihomo start failed: $msg")
                         if (killSwitchEnabled) {
                             appendLog("[service] kill-switch: ядро не поднялось → трафик заблокирован (TUN держим)")
@@ -575,6 +593,7 @@ class SlaveVpnService : VpnService() {
             currentState = "error"
             currentError = "tun: $msg"
             requestTileUpdate(applicationContext)
+            publishStatusChange()
             appendLog("[service] VPN setup failed: $msg")
             setShouldRun(applicationContext, false)
             notify("Ошибка: $msg")
@@ -673,6 +692,7 @@ class SlaveVpnService : VpnService() {
         currentState = "disconnected"
         currentError = null
         requestTileUpdate(applicationContext)
+        publishStatusChange()
         notify("Отключено")
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -699,6 +719,7 @@ class SlaveVpnService : VpnService() {
         trafficJob?.cancel(); trafficJob = null
         currentState = "connecting"
         requestTileUpdate(applicationContext)
+        publishStatusChange()
         notify("Переподключение…")
         val prevJob = coreJob
         coreJob = null
@@ -818,6 +839,10 @@ class SlaveVpnService : VpnService() {
         physicalNetworkUsable = isNetworkUsable(capabilities)
         currentNetworkTransport = describePhysicalNetwork(connectivity, network)
         val changed = networkHandover.update(network, physicalNetworkUsable)
+        if (changed) {
+            networkRecoveryPhase = networkHandover.recoveryPhase()
+            publishStatusChange()
+        }
         // Capabilities may become usable after the first DNS64 lookup failed.
         // Retry discovery on those events even when the Network is unchanged.
         if (physicalNetworkUsable) {
@@ -954,6 +979,7 @@ class SlaveVpnService : VpnService() {
         physicalNetworkUsable = false
         currentNetworkTransport = "none"
         networkHandover.update(null)
+        networkRecoveryPhase = null
         nat64Lookup?.cancel()
         nat64LookupNetwork = null
         publishNat64Prefix(null)

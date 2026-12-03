@@ -57,6 +57,8 @@ export interface AndroidDnsProfileOptions {
 }
 
 export interface AndroidDnsPolicyOptions {
+  /** Alternate endpoint of the same provider for proxy hostnames only. */
+  nodeDohAlternate?: string
   /** Proxy node domains — excluded from fake-ip and resolved without system DNS. */
   nodeDomainSuffixes: readonly string[]
   /** Whether RU destinations are resolved directly in bypass-style modes. */
@@ -117,7 +119,11 @@ export function applyAndroidDnsPolicy(
         { id: 'android-ru-geosite', matchType: 'geosite', value: 'category-ru', resolverTag: [...RU_DIRECT_RESOLVERS] },
       ]
     : []
-  const nodeResolverTags = primaryResolvers.map((resolver) => resolver.url)
+  const nodeResolvers = [...primaryResolvers]
+  if (opts.nodeDohAlternate && !nodeResolvers.some(r => r.url === opts.nodeDohAlternate)) {
+    nodeResolvers.push({ type: 'doh', url: opts.nodeDohAlternate, preferH3: false })
+  }
+  const nodeResolverTags = nodeResolvers.map((resolver) => resolver.url)
   const nodeRules: DnsRule[] = opts.nodeDomainSuffixes.map((suffix, index) => ({
     id: `android-node-${index}`,
     matchType: 'domain_suffix',
@@ -140,7 +146,7 @@ export function applyAndroidDnsPolicy(
     ...(fallbackResolvers ? { fallbackNameservers: fallbackResolvers } : {}),
     ...(bootstrapResolvers ? { bootstrapNameservers: bootstrapResolvers } : {}),
     ...(defaultResolvers ? { defaultNameservers: defaultResolvers } : {}),
-    proxyServerNameservers: primaryResolvers,
+    proxyServerNameservers: nodeResolvers,
     ...(opts.disablePreferH3
       ? { preferH3: false }
       : profile.preferH3 !== undefined
