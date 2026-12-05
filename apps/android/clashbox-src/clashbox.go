@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
@@ -127,6 +128,7 @@ func Start(configContent string) error {
 	if err != nil {
 		return err
 	}
+	preferIPv6ProxyEndpoints(raw.Proxy)
 	cfg, err := config.ParseRawConfig(raw)
 	if err != nil {
 		if xrayStarted {
@@ -142,6 +144,23 @@ func Start(configContent string) error {
 func Stop() {
 	executor.Shutdown()
 	_ = stopXray()
+}
+
+// Keep explicitly imported preferences and scope the default to VLESS
+// transports with a TCP upstream. The Xray bridge has its own dialer.
+func preferIPv6ProxyEndpoints(proxies []map[string]any) {
+	if runtime.GOOS != "android" {
+		return
+	}
+	for _, proxy := range proxies {
+		if proxy["type"] != "vless" || proxy["ip-version"] != nil {
+			continue
+		}
+		switch proxy["network"] {
+		case nil, "", "tcp", "ws", "grpc", "http", "h2", "httpupgrade":
+			proxy["ip-version"] = "ipv6-prefer"
+		}
+	}
 }
 
 // Version returns the embedded mihomo core version string.
@@ -352,6 +371,7 @@ func ProbeOffline(configContent string, protector Protector, handler ProbeResult
 	if err != nil {
 		return err
 	}
+	preferIPv6ProxyEndpoints(raw.Proxy)
 	if xrayStarted {
 		defer stopXray()
 	}

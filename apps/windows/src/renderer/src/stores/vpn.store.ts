@@ -15,6 +15,7 @@ interface VpnStore {
   status: VPNStatus
   traffic: TrafficStats
   health: VpnHealthPayload | null
+  healthCheckRevision: number
   engineVersion: string | null
   reconnectAttempts: number
   connectionStartedAt: number | null
@@ -38,6 +39,7 @@ interface VpnStore {
   setMode: (mode: VPNMode) => Promise<void>
   fetchStatus: () => Promise<void>
   setHealth: (health: VpnHealthPayload | null) => void
+  retryHealthCheck: () => void
   setEngineVersion: (v: string | null) => void
   fetchProxyList: () => Promise<void>
   setProxy: (name: string) => Promise<void>
@@ -77,6 +79,7 @@ export const useVpnStore = create<VpnStore>()(
     status: INITIAL_VPN_STATUS,
     traffic: EMPTY_TRAFFIC_STATS,
     health: null,
+    healthCheckRevision: 0,
     engineVersion: null,
     reconnectAttempts: 0,
     connectionStartedAt: null,
@@ -150,6 +153,7 @@ export const useVpnStore = create<VpnStore>()(
     },
 
     setHealth: (health) => set({ health }),
+    retryHealthCheck: () => set(s => ({ health: null, healthCheckRevision: s.healthCheckRevision + 1 })),
 
     setEngineVersion: (v) => set({ engineVersion: v }),
 

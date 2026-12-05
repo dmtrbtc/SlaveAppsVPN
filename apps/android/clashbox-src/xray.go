@@ -3,16 +3,22 @@
 package clashbox
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net"
+	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
+	"github.com/metacubex/mihomo/component/dialer"
+	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
 	_ "github.com/xtls/xray-core/main/distro/all"
 	"github.com/xtls/xray-core/transport/internet"
@@ -22,16 +28,19 @@ const finalMaskOutbound = "slave-xray-finalmask"
 
 // XrayResolver resolves the upstream on the physical Android network.
 type XrayResolver interface {
+	// Resolve returns newline-separated addresses from the physical network.
 	Resolve(host string) string
 }
 
-var xrayResolver XrayResolver
+type xrayHostResolver struct{ XrayResolver }
+
+var xrayResolver atomic.Pointer[xrayHostResolver]
 
 func SetXrayResolver(resolver XrayResolver) {
-	xrayResolver = resolver
+	xrayResolver.Store(&xrayHostResolver{resolver})
 }
 
-func resolveXrayUpstream(outbound, stream map[string]any) error {
+func preserveXrayServerName(outbound, stream map[string]any) error {
 	settings, _ := outbound["settings"].(map[string]any)
 	if targets, ok := settings["vnext"].([]any); ok && len(targets) == 1 {
 		settings, _ = targets[0].(map[string]any)
@@ -42,13 +51,6 @@ func resolveXrayUpstream(outbound, stream map[string]any) error {
 	}
 	if net.ParseIP(host) != nil {
 		return nil
-	}
-	if xrayResolver == nil {
-		return errors.New("FinalMask physical DNS unavailable")
-	}
-	address := xrayResolver.Resolve(host)
-	if net.ParseIP(address) == nil {
-		return errors.New("FinalMask upstream DNS failed")
 	}
 	if security, _ := stream["security"].(string); security == "tls" || security == "reality" {
 		key := security + "Settings"
@@ -61,7 +63,6 @@ func resolveXrayUpstream(outbound, stream map[string]any) error {
 			options["serverName"] = host
 		}
 	}
-	settings["address"] = address
 	return nil
 }
 
@@ -166,7 +167,7 @@ func prepareFinalMask(proxies []map[string]any, protector Protector) (bool, erro
 			outbound["proxySettings"] != nil || sockopt["dialerProxy"] != nil {
 			return false, errors.New("FinalMask requires a standalone VLESS/TCP outbound")
 		}
-		if err := resolveXrayUpstream(outbound, stream); err != nil {
+		if err := preserveXrayServerName(outbound, stream); err != nil {
 			if converted {
 				continue
 			}
@@ -216,6 +217,58 @@ type protectedXrayDialer struct {
 	protector Protector
 }
 
+// Delegate each numeric TCP attempt to Xray so socket protection and its
+// transport options also apply to the fallback address.
+type xrayEndpointDialer struct{ internet.DefaultSystemDialer }
+
+func (d *xrayEndpointDialer) Dial(ctx context.Context, src xnet.Address, dest xnet.Destination, opts *internet.SocketConfig) (net.Conn, error) {
+	if dest.Network != xnet.Network_TCP || !dest.Address.Family().IsDomain() {
+		return d.DefaultSystemDialer.Dial(ctx, src, dest, opts)
+	}
+	dns := xrayResolver.Load()
+	if dns == nil || dns.XrayResolver == nil {
+		return nil, errors.New("Xray physical DNS unavailable")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	addresses := make(chan []netip.Addr, 1)
+	go func() { addresses <- xrayEndpointAddresses(dns.Resolve(dest.Address.Domain())) }()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case ips := <-addresses:
+		if len(ips) == 0 {
+			return nil, errors.New("Xray upstream DNS failed")
+		}
+		return dialer.DialTCPAddresses(ctx, ips, strconv.Itoa(int(dest.Port)), func(ctx context.Context, _, address string) (net.Conn, error) {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, err
+			}
+			attempt := dest
+			attempt.Address = xnet.ParseAddress(host)
+			return d.DefaultSystemDialer.Dial(ctx, src, attempt, opts)
+		})
+	}
+}
+
+func xrayEndpointAddresses(resolved string) []netip.Addr {
+	var ipv6, ipv4 []netip.Addr
+	seen := make(map[netip.Addr]bool)
+	for _, line := range strings.Fields(resolved) {
+		if ip, err := netip.ParseAddr(line); err == nil && !seen[ip.Unmap()] {
+			ip = ip.Unmap()
+			if ip.Is6() {
+				ipv6 = append(ipv6, ip)
+			} else {
+				ipv4 = append(ipv4, ip)
+			}
+			seen[ip] = true
+		}
+	}
+	return append(ipv6, ipv4...)
+}
+
 var xrayDialer atomic.Pointer[protectedXrayDialer]
 var xrayControllerOnce sync.Once
 var xrayControllerError error
@@ -231,6 +284,9 @@ func startXray(config string, protector Protector) error {
 	}
 	xrayControllerOnce.Do(func() {
 		xrayControllerError = internet.RegisterDialerController(protectXraySocket)
+		if xrayControllerError == nil {
+			internet.UseAlternativeSystemDialer(&xrayEndpointDialer{})
+		}
 	})
 	if xrayControllerError != nil {
 		return errors.New("Xray socket protector registration failed")

@@ -69,6 +69,8 @@ foreach ($RequiredPath in @(
   (Join-Path $PatchRoot '0003-modern-reality-dependency.patch'),
   (Join-Path $PatchRoot '0004-reality-clienthello-fragmentation.patch'),
   (Join-Path $PatchRoot '0005-android-nat64-dial.patch'),
+  (Join-Path $PatchRoot '0006-android-proxy-dual-stack.patch'),
+  (Join-Path $PatchRoot '0007-android-proxy-dual-stack-tests.patch'),
   $GoExe,
   $GomobileExe,
   $GobindExe,
@@ -162,8 +164,12 @@ try {
   if ($LASTEXITCODE -ne 0) { throw "git archive failed with exit code $LASTEXITCODE" }
   & tar -xf $SourceArchive -C $SourcePath
   if ($LASTEXITCODE -ne 0) { throw "source extraction failed with exit code $LASTEXITCODE" }
+  # Git may discover a parent checkout when TMP is inside the monorepo and
+  # silently skip every patch whose path is outside that checkout prefix.
+  & git -C $SourcePath init --quiet
+  if ($LASTEXITCODE -ne 0) { throw "temporary patch workspace initialization failed" }
 
-  foreach ($PatchName in @('0001-modern-reality-client.patch', '0002-modern-reality-tests.patch', '0003-modern-reality-dependency.patch', '0004-reality-clienthello-fragmentation.patch', '0005-android-nat64-dial.patch')) {
+  foreach ($PatchName in @('0001-modern-reality-client.patch', '0002-modern-reality-tests.patch', '0003-modern-reality-dependency.patch', '0004-reality-clienthello-fragmentation.patch', '0005-android-nat64-dial.patch', '0006-android-proxy-dual-stack.patch', '0007-android-proxy-dual-stack-tests.patch')) {
     & git -C $SourcePath apply '--whitespace=error-all' (Join-Path $PatchRoot $PatchName)
     if ($LASTEXITCODE -ne 0) { throw "Unable to apply owned Mihomo patch: $PatchName" }
   }
@@ -185,13 +191,20 @@ try {
       & $GoExe mod edit '-dropreplace=google.golang.org/protobuf'
       if ($LASTEXITCODE -ne 0) { throw 'Unable to select shared protobuf dependency' }
       $Tags += ',xray'
-      $VersionSuffix = '-slave.7-xray'
+      $VersionSuffix = '-slave.8-xray'
       $ExtraLinkFlags = '-checklinkname=0 -extldflags=-Wl,-z,max-page-size=16384 '
     }
     # gomobile requires the matching x/mobile/bind package to be present in the
     # source module. Pin it to the exact revision used to build gomobile/gobind.
     & $GoExe get '-tool' "golang.org/x/mobile/cmd/gobind@$MobileGraphVersion"
     if ($LASTEXITCODE -ne 0) { throw "go get x/mobile gobind tool failed with exit code $LASTEXITCODE" }
+    if ($EmbeddedXray) {
+      if (-not (Test-Path -LiteralPath (Join-Path $SourcePath 'component/dialer/endpoint_test.go'))) {
+        throw 'Android address-family fallback tests were not applied'
+      }
+      & $GoExe test './component/dialer' '-run' '^TestDialTCPAddresses' '-count=1'
+      if ($LASTEXITCODE -ne 0) { throw 'Android address-family fallback tests failed' }
+    }
 
     $LdFlags = "${ExtraLinkFlags}-X github.com/metacubex/mihomo/constant.Version=$ExpectedTag$VersionSuffix -X github.com/metacubex/mihomo/constant.BuildTime=$BuildTime -s -w -buildid="
     Invoke-NativeChecked -FilePath $GomobileExe -Label 'gomobile bind' -Arguments @(
@@ -268,7 +281,7 @@ try {
   $Artifact = Get-Item -LiteralPath $OutputPath
   Write-Host 'clashbox AAR built and verified'
   Write-Host "  source:  $ExpectedTag ($ExpectedCommit)"
-  Write-Host "  patches: REALITY 26.11.9, ClientHello fragmentation, Android NAT64"
+  Write-Host "  patches: REALITY 26.11.9, ClientHello fragmentation, Android NAT64 and dual-stack proxy dialing"
   Write-Host "  output:  $OutputPath"
   Write-Host "  size:    $([math]::Round($Artifact.Length / 1MB, 2)) MB"
   Write-Host "  sha256:  $Sha256"

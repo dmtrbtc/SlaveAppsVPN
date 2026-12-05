@@ -231,7 +231,7 @@ class SlaveVpnPlugin : Plugin() {
             val component = android.content.ComponentName(act, SlaveVpnTileService::class.java)
             sbm.requestAddTileService(
                 component,
-                "SLAVE VPN",
+                act.getText(R.string.app_name),
                 icon,
                 { r -> act.runOnUiThread(r) },
                 java.util.function.Consumer { result ->
@@ -710,7 +710,7 @@ class SlaveVpnPlugin : Plugin() {
         val downloadId = try {
             dm.enqueue(
                 DownloadManager.Request(Uri.parse(url))
-                    .setTitle("SLAVE VPN — обновление")
+                    .setTitle("${context.getString(R.string.app_name)} — обновление")
                     .setDescription("Загрузка новой версии")
                     .setMimeType("application/vnd.android.package-archive")
                     .setDestinationInExternalFilesDir(context, Environment.DIRECTORY_DOWNLOADS, "slavevpn-update.apk")

@@ -4,6 +4,11 @@ All notable changes to SLAVE VPN are documented here.
 
 ## [Unreleased]
 
+## [0.3.1-dev.6]
+
+- Android tries both address families when connecting to a VPN endpoint and reports the result of a separate connectivity check.
+- Android Dev builds display the name SlaveApps.dev.
+
 ## [0.3.1-dev.5] — 2026-12-03
 
 - Improved Android navigation, subscription management, availability checks and VPN recovery feedback.

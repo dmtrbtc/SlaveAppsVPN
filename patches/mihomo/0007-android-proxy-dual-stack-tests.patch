@@ -1,0 +1,54 @@
+diff --git a/component/dialer/endpoint_test.go b/component/dialer/endpoint_test.go
+new file mode 100644
+--- /dev/null
++++ b/component/dialer/endpoint_test.go
+@@ -0,0 +1,49 @@
++package dialer
++
++import (
++	"context"
++	"net"
++	"net/netip"
++	"testing"
++	"time"
++)
++
++func TestDialTCPAddressesFallsBackToTheOtherFamily(t *testing.T) {
++	ipv4 := netip.MustParseAddr("192.0.2.1")
++	ipv6 := netip.MustParseAddr("2001:db8::1")
++	for _, ips := range [][]netip.Addr{{ipv4, ipv6}, {ipv6, ipv4}} {
++		t.Run(ips[0].String(), func(t *testing.T) {
++			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++			defer cancel()
++			peer, expected := net.Pipe()
++			defer peer.Close()
++			defer expected.Close()
++			conn, err := DialTCPAddresses(ctx, ips, "443", func(ctx context.Context, _, addr string) (net.Conn, error) {
++				if addr == net.JoinHostPort(ips[1].String(), "443") {
++					return expected, nil
++				}
++				<-ctx.Done()
++				return nil, ctx.Err()
++			})
++			if err != nil || conn != expected {
++				t.Fatalf("expected fallback connection, got %v, %v", conn, err)
++			}
++			if ctx.Err() != nil {
++				t.Fatal("fallback waited for the original dial deadline")
++			}
++		})
++	}
++}
++
++func TestDialTCPAddressesSupportsSingleStack(t *testing.T) {
++	ip := netip.MustParseAddr("2001:db8::1")
++	conn, err := DialTCPAddresses(context.Background(), []netip.Addr{ip}, "443", func(_ context.Context, _, addr string) (net.Conn, error) {
++		if addr != "[2001:db8::1]:443" {
++			t.Errorf("dial address = %s", addr)
++		}
++		return nil, context.DeadlineExceeded
++	})
++	if conn != nil || err == nil {
++		t.Fatalf("expected original dial failure, got %v, %v", conn, err)
++	}
++}

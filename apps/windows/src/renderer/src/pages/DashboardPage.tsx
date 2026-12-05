@@ -16,6 +16,7 @@ import { Badge } from '../components/ui/badge'
 import { Button } from '../components/ui/button'
 import { StatTile } from '../components/ui/stat-tile'
 import { isAppVisible } from '../android/app-visibility'
+import { IS_MOBILE } from '../lib/platform'
 import {
   useVpnStore,
   selectVpnStatus,
@@ -60,7 +61,7 @@ function UptimeClock({ connectedAt }: { connectedAt: number | null }) {
 
 // ─── Top status bar ──────────────────────────────────────────────────────────
 
-function StatusBar() {
+function StatusBar({ connectedLabel }: { connectedLabel: string }) {
   const state = useVpnStore(selectConnectionState)
   const status = useVpnStore(selectVpnStatus)
 
@@ -71,7 +72,7 @@ function StatusBar() {
     'bg-border-strong'
 
   const stateLabel =
-    state === 'connected'    ? 'Защищено' :
+    state === 'connected'    ? connectedLabel :
     state === 'connecting'   ? 'Подключение...' :
     state === 'reconnecting' ? (status.networkRecovery === 'waiting' ? 'Ожидание сети' : 'Переподключение...') :
     state === 'disconnecting'? 'Отключение...' :
@@ -254,8 +255,12 @@ function RightColumn() {
 export function DashboardPage() {
   const state = useVpnStore(selectConnectionState)
   const { networkRecovery } = useVpnStore(selectVpnStatus)
+  const health = useVpnStore(s => s.health)
+  const retryHealthCheck = useVpnStore(s => s.retryHealthCheck)
   const connect = useVpnStore(s => s.connect)
   const disconnect = useVpnStore(s => s.disconnect)
+  const connectedLabel = !IS_MOBILE ? 'Защищено' : !health ? 'Проверяем связь' :
+    health.connectivityOk ? 'VPN подключён' : 'Сервер не отвечает'
 
   const handleToggle = () => {
     if (state === 'connected' || networkRecovery) void disconnect()
@@ -272,7 +277,7 @@ export function DashboardPage() {
       <SubscriptionExpiryBanner />
 
       {/* Top status bar */}
-      <StatusBar />
+      <StatusBar connectedLabel={connectedLabel} />
 
       {/* Content */}
       <div className="flex-1 overflow-y-auto px-4 py-5 sm:px-6 flex flex-col gap-5">
@@ -293,9 +298,15 @@ export function DashboardPage() {
               <AuroraOrb
                 state={state}
                 networkRecovery={networkRecovery}
+                connectedLabel={connectedLabel}
                 onToggle={handleToggle}
                 size={200}
               />
+              {IS_MOBILE && state === 'connected' && !networkRecovery && health && !health.connectivityOk && (
+                <Button variant="secondary" size="sm" className="mx-auto mt-3 flex" onClick={retryHealthCheck}>
+                  Повторить проверку
+                </Button>
+              )}
             </motion.div>
           </div>
 

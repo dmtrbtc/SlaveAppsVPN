@@ -11,6 +11,7 @@ import {
 } from '../stores/vpn.store'
 
 const PROBE_INTERVAL_MS = 15000
+const PROBE_TARGETS = ['https://www.gstatic.com/generate_204', 'https://www.cloudflare.com/cdn-cgi/trace']
 // Require this many consecutive url-test failures before reporting "no internet",
 // so a single transient blip doesn't flip the badge to red.
 const FAIL_THRESHOLD = 2
@@ -41,6 +42,8 @@ export function useAndroidConnectionHealth(): void {
   const activeProxy = useVpnStore(s => s.activeProxy)
   const selectedProxy = useVpnStore(selectSelectedProxy)
   const setHealth = useVpnStore(s => s.setHealth)
+  const revision = useVpnStore(s => s.healthCheckRevision)
+  const connectedAt = useVpnStore(s => s.status.connectedAt)
 
   useEffect(() => {
     if (!IS_MOBILE) return
@@ -52,6 +55,8 @@ export function useAndroidConnectionHealth(): void {
     setHealth(null)
     let cancelled = false
     let fails = 0
+    let running = false
+    let verified = false
     // Prefer the real leaf node; fall back to the selected target / the Auto group.
     const target = activeProxy || selectedProxy || AUTO_GROUP
 
@@ -59,24 +64,25 @@ export function useAndroidConnectionHealth(): void {
       // The probe is a real HTTPS round-trip through the tunnel — it wakes the
       // modem. Only run it while the app is on screen; the badge is invisible
       // anyway when backgrounded (battery drain).
-      if (!isAppVisible()) return
+      if (running || !isAppVisible()) return
+      running = true
       const t = useVpnStore.getState().traffic
       const trafficActive = t.downloadSpeedBps + t.uploadSpeedBps > 0
       try {
-        const res = await vpnApi.testDelay({ name: target, timeout: 5000 })
-        if (cancelled) return
-        const ok = res !== null && res.delay > 0 && res.delay < 65535
-        if (ok) {
-          fails = 0
-          setHealth(makeHealth(true, trafficActive))
-        } else {
-          fails += 1
-          if (fails >= FAIL_THRESHOLD) setHealth(makeHealth(false, trafficActive))
+        for (const url of PROBE_TARGETS) {
+          const res = await vpnApi.testDelay({ name: target, url, timeout: 4500 }).catch(() => null)
+          if (cancelled) return
+          if (res && res.delay > 0 && res.delay < 65535) {
+            verified = true
+            fails = 0
+            setHealth(makeHealth(true, trafficActive))
+            return
+          }
         }
-      } catch {
-        if (cancelled) return
         fails += 1
-        if (fails >= FAIL_THRESHOLD) setHealth(makeHealth(false, trafficActive))
+        if (!verified || fails >= FAIL_THRESHOLD) setHealth(makeHealth(false, trafficActive))
+      } finally {
+        running = false
       }
     }
 
@@ -86,5 +92,5 @@ export function useAndroidConnectionHealth(): void {
       cancelled = true
       clearInterval(id)
     }
-  }, [state, activeProxy, selectedProxy, setHealth])
+  }, [state, activeProxy, selectedProxy, connectedAt, revision, setHealth])
 }

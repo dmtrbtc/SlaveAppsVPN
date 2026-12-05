@@ -37,19 +37,21 @@ const ANIMATED_STATES: VPNConnectionState[] = ['connecting', 'connected', 'recon
 interface AuroraOrbProps {
   state: VPNConnectionState
   networkRecovery?: VPNStatus['networkRecovery']
+  connectedLabel?: string
   onToggle: () => void
   size?: number
   className?: string
 }
 
-export function AuroraOrb({ state, networkRecovery, onToggle, size = 240, className }: AuroraOrbProps) {
+export function AuroraOrb({ state, networkRecovery, connectedLabel = STATE_LABELS.connected, onToggle, size = 240, className }: AuroraOrbProps) {
   const prefersReducedMotion = useReducedMotion()
   const isAnimated = ANIMATED_STATES.includes(state) && !prefersReducedMotion
   const isClickable = Boolean(networkRecovery) || (state !== 'connecting' && state !== 'disconnecting' && state !== 'reconnecting')
 
   const { from, to, glow } = STATE_GRADIENT[state]
   const label = networkRecovery === 'waiting' ? 'Ожидание сети' :
-    networkRecovery === 'reconnecting' ? 'Переподключение...' : STATE_LABELS[state]
+    networkRecovery === 'reconnecting' ? 'Переподключение...' :
+    state === 'connected' ? connectedLabel : STATE_LABELS[state]
 
   const handleClick = useCallback(() => {
     if (isClickable) onToggle()

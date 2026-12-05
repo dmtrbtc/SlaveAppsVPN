@@ -9,15 +9,15 @@ so ordinary application builds do not need Go, gomobile, or the Android NDK.
 | Property | Value |
 | --- | --- |
 | Source | [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo) tag `v1.19.30`, commit `ac017cdd246ce8bd547653d927e7bf77d7ee73d5`, plus owned patches in `patches/mihomo` |
-| Embedded version | `v1.19.30-slave.7-xray` |
-| SHA-256 | `d06ff20306ccc255f36248e9cbb80cc59ac96460cf5daa9046aff2e2e50d503d` |
+| Embedded version | `v1.19.30-slave.8-xray` |
+| SHA-256 | `683555bf7408dd87ee2435b48d1ff4a0575b6b6f477475e8597864eabe71311d` |
 | Go | `1.27.3` (verified in the shipped ARM64 library's build info) |
 | gomobile / gobind | `golang.org/x/mobile@v0.0.0-20261011034528-197770444867` |
 | Embedded Xray | `v1.260327.1-0.20261109052709-676eaf66f8f0`, used for TCP FinalMask and eligible VLESS REALITY transports |
 | Android toolchain | JDK 21, NDK `26.1.10909125`, minimum API 21 |
 | Build tags | `cmfa,with_gvisor,xray` |
 | Targets | `arm64-v8a`, `armeabi-v7a` |
-| Size | 54,315,046 bytes (51.80 MiB) |
+| Size | 57,575,450 bytes (54.91 MiB) |
 | License | GPL-3.0 (inherited from Mihomo) |
 
 The generated Java package is `com.slavevpn.clash.clashbox`. Its exported

@@ -115,7 +115,7 @@ object ClashBridge {
         check(!running) { "VPN core is already running" }
         if (config.contains("slave-xray-finalmask:") || config.contains("slave-xray-vision:")) {
             installXrayResolver { host ->
-                runCatching { network.getAllByName(host).firstOrNull()?.hostAddress.orEmpty() }
+                runCatching { network.getAllByName(host).mapNotNull { it.hostAddress }.joinToString("\n") }
                     .getOrDefault("")
             }
         }

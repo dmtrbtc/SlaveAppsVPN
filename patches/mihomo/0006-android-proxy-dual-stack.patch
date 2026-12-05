@@ -1,0 +1,86 @@
+diff --git a/component/resolver/resolver.go b/component/resolver/resolver.go
+--- a/component/resolver/resolver.go
++++ b/component/resolver/resolver.go
+@@ -5,6 +5,7 @@
+ 	"errors"
+ 	"fmt"
+ 	"net/netip"
++	"runtime"
+ 	"time"
+ 
+ 	"github.com/metacubex/mihomo/common/utils"
+@@ -102,9 +103,14 @@
+ 	return ResolveIPv4WithResolver(ctx, host, DefaultResolver)
+ }
+ 
++// Android proxy endpoints use both address families independently of DNS for sites.
++func androidProxyResolver(r Resolver) bool {
++	return runtime.GOOS == "android" && r != nil && r == ProxyServerHostResolver && r != DefaultResolver
++}
++
+ // LookupIPv6WithResolver same as LookupIPv6, but with a resolver
+ func LookupIPv6WithResolver(ctx context.Context, host string, r Resolver) ([]netip.Addr, error) {
+-	if DisableIPv6 {
++	if DisableIPv6 && !androidProxyResolver(r) {
+ 		return nil, ErrIPv6Disabled
+ 	}
+ 
+@@ -158,7 +164,7 @@
+ 	}
+ 
+ 	if r != nil && r.Invalid() {
+-		if DisableIPv6 {
++		if DisableIPv6 && !androidProxyResolver(r) {
+ 			return r.LookupIPv4(ctx, host)
+ 		}
+ 		return r.LookupIP(ctx, host)
+diff --git a/dns/resolver.go b/dns/resolver.go
+--- a/dns/resolver.go
++++ b/dns/resolver.go
+@@ -4,6 +4,7 @@
+ 	"context"
+ 	"errors"
+ 	"net/netip"
++	"runtime"
+ 	"time"
+ 
+ 	"github.com/metacubex/mihomo/common/arc"
+@@ -604,7 +605,7 @@
+ 
+ 	if len(config.ProxyServer) != 0 {
+ 		rs.ProxyResolver = &Resolver{
+-			ipv6:        config.IPv6,
++			ipv6:        config.IPv6 || runtime.GOOS == "android",
+ 			main:        cacheTransform(config.ProxyServer),
+ 			cache:       config.newCache(),
+ 			ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
+diff --git a/component/dialer/dialer.go b/component/dialer/dialer.go
+--- a/component/dialer/dialer.go
++++ b/component/dialer/dialer.go
+@@ -74,6 +74,26 @@
+ 	default:
+ 		return nil, ErrorInvalidedNetworkStack
+ 	}
++}
++
++// DialTCPAddresses uses the normal family fallback with pre-resolved endpoints.
++// The first address controls the preferred family and dial must honor ctx.
++func DialTCPAddresses(ctx context.Context, ips []netip.Addr, port string, dial func(context.Context, string, string) (net.Conn, error)) (net.Conn, error) {
++	if len(ips) == 0 {
++		return nil, ErrorNoIpAddress
++	}
++	preference := WithPreferIPv4()
++	if ips[0].Is6() {
++		preference = WithPreferIPv6()
++	}
++	opt := applyOptions(preference, WithNetDialer(netDialFunc(dial)))
++	return dualStackDialContext(ctx, parallelDialContext, "tcp", ips, port, opt)
++}
++
++type netDialFunc func(context.Context, string, string) (net.Conn, error)
++
++func (f netDialFunc) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
++	return f(ctx, network, address)
+ }
+ 
+ func ListenPacket(ctx context.Context, network, address string, rAddrPort netip.AddrPort, options ...Option) (net.PacketConn, error) {

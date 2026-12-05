@@ -21,6 +21,7 @@ import android.net.VpnService
 import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import com.slavevpn.app.R
 
 class SlaveVpnTileService : TileService() {
 
@@ -87,7 +88,7 @@ class SlaveVpnTileService : TileService() {
             "connecting" -> { tile.state = Tile.STATE_ACTIVE; tile.subtitleCompat("Подключение…") }
             else -> { tile.state = Tile.STATE_INACTIVE; tile.subtitleCompat("Отключено") }
         }
-        tile.label = "SLAVE VPN"
+        tile.label = getString(R.string.app_name)
         tile.updateTile()
     }
 

@@ -461,7 +461,7 @@ class SlaveVpnService : VpnService() {
             val startNetworkRevision = networkHandover.snapshot()
             registerNetworkMonitor()
             val builder = Builder()
-                .setSession("SLAVE VPN")
+                .setSession(getString(R.string.app_name))
                 .addAddress("172.19.0.1", 30)
                 .addAddress("fdfe:dcba:9876::1", 126)
                 .addRoute("0.0.0.0", 0)
@@ -511,7 +511,8 @@ class SlaveVpnService : VpnService() {
                         protect = { fd -> protect(fd) },
                         resolveXrayHost = { host ->
                             runCatching {
-                                physicalNetwork?.getAllByName(host)?.firstOrNull()?.hostAddress.orEmpty()
+                                physicalNetwork?.getAllByName(host)?.mapNotNull { it.hostAddress }
+                                    ?.joinToString("\n").orEmpty()
                             }.getOrDefault("")
                         },
                         onLog = { level, message -> appendLog("[$level] $message") },
@@ -1136,7 +1137,7 @@ class SlaveVpnService : VpnService() {
         val reconnectPi = PendingIntent.getService(this, 2, reconnectIntent, flags)
 
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("SLAVE VPN")
+            .setContentTitle(getString(R.string.app_name))
             .setContentText(text)
             // Branded status-bar icon: the monochrome SLAVE shield (Android tints
             // it with setColor below) instead of the generic system padlock.
@@ -1174,7 +1175,7 @@ class SlaveVpnService : VpnService() {
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         if (nm.getNotificationChannel(CHANNEL_ID) != null) return
         val channel = NotificationChannel(
-            CHANNEL_ID, "SLAVE VPN", NotificationManager.IMPORTANCE_LOW,
+            CHANNEL_ID, getString(R.string.app_name), NotificationManager.IMPORTANCE_LOW,
         ).apply {
             description = "Active VPN connection"
             setShowBadge(false)
