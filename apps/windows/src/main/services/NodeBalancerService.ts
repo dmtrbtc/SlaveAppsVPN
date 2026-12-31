@@ -100,10 +100,10 @@ export class NodeBalancerService {
   private initBalancer(): void {
     const proberShim: LatencyProber = new ApiProber(this.apiPort, this.apiSecret)
     this.balancer = new NodeBalancer(proberShim, null)
-    this.balancer.onSelect((name) => {
-      getLogger().info({ name }, 'Balancer selected best node')
-      sendToRenderer(IpcChannel.EVENT_PROXY_CHANGED, name)
-      sendToRenderer(IpcChannel.EVENT_BALANCER_STATE, this.getState())
+    this.balancer.onSelect(() => {
+      // Ranking does not change the runtime selector.
+      getLogger().info('Balancer recommendation updated')
+      this.emitState()
     })
   }
 

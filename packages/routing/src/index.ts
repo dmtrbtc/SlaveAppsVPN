@@ -51,3 +51,10 @@ export {
   composeScenarios,
   getDefaultEnabledScenarios,
 } from './scenarios'
+
+export { predictMihomoRoute } from './prediction/predictMihomoRoute'
+export type { PredictedRouteAction, RouteUnknownReason, MihomoRoutePrediction, MihomoRoutePredictionInput } from './prediction/predictMihomoRoute'
+export { predictAcceptedMihomoRoute, verifyEffectiveSelectorGraph, encodeSelectorGraph, isAcceptedPredictionCurrent } from './prediction/predictAcceptedMihomoRoute'
+export type { AppliedRouteStamp, EffectiveSelectorNode, AcceptedRouteSnapshot, CurrentRouteState, RouteAdmission, RouteCheckIdentity, AcceptedRouteCheck, AcceptedRoutePrediction } from './prediction/predictAcceptedMihomoRoute'
+export { createRouteObservationFixtureSnapshot, evaluateRouteObservationFixture, OBSERVATION_FIXTURE_HOST, OBSERVATION_FIXTURE_PORT } from './observation/routeObservationFixture'
+export type { ObservationRouteAction, ObservationApp, ObservationBinding, FreshHttpsTransport, ObservationFixtureAttempt, ObservationFixtureCurrent, ObservationEvidence, ObservationFixtureCompletion, ObservationFixtureInput, ObservationUnknownReason, ObservationFixtureVerdict, ObservationFixtureSnapshot } from './observation/routeObservationFixture'

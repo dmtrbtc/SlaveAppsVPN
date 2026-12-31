@@ -50,10 +50,14 @@ function Bootstrap({ children }: { children: React.ReactNode }) {
     if (isBootstrapping && !timedOut) return
     // Fetch live state + server list, THEN honour "Автоподключение" once: the
     // auto-connect guard needs both (skip if already connected / no server known).
+    const lifetime = new AbortController()
+    const { signal } = lifetime
     void (async () => {
-      await fetchStatus()
-      await useVpnStore.getState().fetchProxyList()
-      await useVpnStore.getState().maybeAutoConnect()
+      await fetchStatus(signal)
+      if (signal.aborted) return
+      await useVpnStore.getState().fetchProxyList(signal)
+      if (signal.aborted) return
+      await useVpnStore.getState().maybeAutoConnect(signal)
     })()
 
     let unsubVpn = NOOP_UNSUB
@@ -73,6 +77,7 @@ function Bootstrap({ children }: { children: React.ReactNode }) {
     }
 
     return () => {
+      lifetime.abort()
       unsubVpn()
       unsubAuth()
       unsubDiag()

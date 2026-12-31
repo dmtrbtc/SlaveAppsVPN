@@ -59,6 +59,9 @@ export class RuntimeManager {
       if (this.engine!.getState() === 'crashed') await this.engine!.stop('crashed')
       if (revision !== this.lifecycleRevision || this.disposed) return
       await this.engine!.start(snapshot)
+      // start may finish after another connect, disconnect or dispose has
+      // already retired its lifecycle. Only the current owner may publish.
+      if (revision !== this.lifecycleRevision || this.disposed) return
       this.currentProfile = snapshot
       this.appliedProfileHash = fingerprintConnectionProfile(snapshot)
     })
@@ -85,6 +88,10 @@ export class RuntimeManager {
       if (revision !== this.lifecycleRevision || this.disposed) return 'none' as const
       if (this.appliedProfileHash === nextHash) return 'none' as const
       const result = await this.engine!.updateProfile(snapshot)
+      // The engine may have completed a reload, but a retired lifecycle must
+      // not publish that result as the current profile or a current reload.
+      // Use the existing stale-operation sentinel, not a native ACK.
+      if (revision !== this.lifecycleRevision || this.disposed) return 'none' as const
       // Only advance the last-known-good profile after the engine accepted it.
       this.currentProfile = snapshot
       this.appliedProfileHash = nextHash

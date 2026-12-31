@@ -199,7 +199,7 @@ function StatsRow() {
 
 // ─── Right column content (varies by state) ───────────────────────────────────
 
-function RightColumn() {
+function RightColumn({ canCancelRecovery }: { canCancelRecovery: boolean }) {
   const state = useVpnStore(selectConnectionState)
   const attempts = useVpnStore(selectReconnectAttempts)
   const startedAt = useVpnStore(selectConnectionStartedAt)
@@ -217,7 +217,11 @@ function RightColumn() {
             className="flex flex-col gap-3"
           >
             {state === 'reconnecting' && attempts > 0 && (
-              <ReconnectDisplay attempts={attempts} startedAt={startedAt} />
+              <ReconnectDisplay
+                attempts={attempts}
+                startedAt={startedAt}
+                canCancelRecovery={canCancelRecovery}
+              />
             )}
             <ConnectionPhaseTracker connectionState={state} />
           </motion.div>
@@ -306,7 +310,7 @@ export function DashboardPage() {
             transition={{ delay: 0.1, duration: 0.3, ease: [0.4, 0, 0.2, 1] }}
             className="rounded-lg border border-border bg-bg-primary p-5 h-full min-h-0 overflow-hidden"
           >
-            <RightColumn />
+            <RightColumn canCancelRecovery={Boolean(networkRecovery)} />
           </motion.div>
         </div>
 

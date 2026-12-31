@@ -197,48 +197,7 @@ test('failed refresh preserves last-known-good source nodes', async () => {
   assert.equal(snapshot.totalProxies, 1)
   assert.equal(snapshot.warnings.length, 1)
 })
-function runtimeFixture(desired, persistedStore) {
-  const { RuntimeManager } = require('@slave-vpn/runtime')
-  const settings = { selectedProxy: desired, vpnMode: 'blocked', notificationsEnabled: false }
-  let dashboardYaml = 'proxies: []'
-  let legacyEntries = []
-  let legacyReads = 0
-  const { RuntimeServiceImpl } = loadService('services/impl/RuntimeServiceImpl.ts', {
-    electron: { Notification: {} }, '../../../shared/ipc/channels': { IpcChannel: {} },
-    '../../window': { sendToRenderer() {} }, './RuntimeEnvironmentValidator': {},
-    '../NodeHealthManager': { getNodeHealthManager: () => ({ getQuarantinedNodes: () => [] }) },
-    './ConfigSourceService': { getConfigSourceService: () => ({ getServerList: async () => { legacyReads++; return legacyEntries } }) },
-    '../../logger': { getLogger: () => logger },
-    '../DnsProfileService': { buildEngineDnsProfile: () => ({ fakeIp: { enabled: false } }), resolveDohUrl: () => 'https://example.test/dns-query' },
-    '../RoutingScenarioService': { getRoutingScenarioService: () => ({ composePolicyForMode: () => null }) },
-    '../SubscriptionStore': { getSubscriptionStore: () => ({ list: () => [{ enabled: true }] }) },
-    '../SubscriptionAggregatorService': { getSubscriptionAggregator: () => ({
-      getSnapshotOrFetch: async () => ({ yaml: dashboardYaml, totalProxies: 1, warnings: [], revision: 1, hash: 'synthetic' }),
-    }) },
-    './sources/WindowsSystemProxy': {},
-  })
-  const applied = []
-  let state = 'idle'
-  const engine = { initialize: async () => {}, on: () => () => {}, getState: () => state,
-    getHealth: () => ({ checkedAt: 0 }),
-    start: async p => { state = 'running'; applied.push(p) },
-    stop: async () => { state = 'idle' },
-    updateProfile: async p => { applied.push(p); return 'hot' } }
-  const manager = new RuntimeManager(() => engine)
-  return (async () => {
-    await manager.initialize('mihomo', {})
-    const service = new RuntimeServiceImpl({ manager, getSettings: () => persistedStore ? persistedStore.getAll() : settings,
-      setSettings: persistedStore ? async patch => { await persistedStore.patch(patch) } : patch => Object.assign(settings, patch),
-      waitForSettings: persistedStore ? () => persistedStore.waitForPersistence() : undefined })
-    service.fetchSubscriptionYaml = async () => ({ yaml: dashboardYaml, proxyCount: 1, source: 'aggregator' })
-    const initial = service.buildDesiredProfile('proxies: []', persistedStore ? persistedStore.getAll() : settings)
-    await manager.connect(initial)
-    return { service, manager, applied, settings, engine,
-      setDashboardYaml: value => { dashboardYaml = value },
-      setLegacyEntries: value => { legacyEntries = value },
-      legacyReads: () => legacyReads }
-  })()
-}
+const runtimeFixture = require('./manualRuntime.cjs')
 
 test('dashboard proxy list uses the same aggregated projection as Mihomo', async () => {
   const f = await runtimeFixture('Manual')
@@ -574,11 +533,17 @@ test('older selection completion cannot overwrite newer user intent', async () =
   const started = new Promise(r => { entered = r })
   const gate = new Promise(r => { release = r })
   let count = 0
-  f.service.applyDesiredProfile = async () => { if (++count === 1) { entered(); await gate } }
+  const apply = f.service.applyDesiredProfile.bind(f.service)
+  f.service.applyDesiredProfile = async reason => {
+    await apply(reason)
+    if (++count === 1) { entered(); await gate }
+  }
   const older = f.service.setSelectedProxy('Older')
   await started
-  await f.service.setSelectedProxy('Newer')
-  release(); await older
+  assert.equal(await f.service.setSelectedProxy('Newer'), 'applied')
+  release()
+  assert.equal(await older, 'superseded')
+  assert.equal(f.manager.getCurrentProfile().selectedProxy, 'Newer')
   assert.equal(f.settings.selectedProxy, 'Newer')
   assert.equal(f.service.activeProxy, 'Newer')
 })
@@ -946,3 +911,54 @@ test('routing composition uses explicit snapshot without reading optimistic sing
   const policy=service.composePolicyForMode('custom',saved)
   assert.ok(policy)
 })
+
+test('disconnect drains the cancelled selection before the next connect reads it', async t => {
+  const f = await persistedRuntimeFixture(t)
+  f.service.runPreflight = async () => {}
+  f.hold()
+  const pending = f.service.setSelectedProxy('Node-B')
+  await flush()
+  assert.equal(f.store.get('selectedProxy'), 'Node-B')
+  await f.service.disconnect()
+  const next = f.service.connect()
+  await flush()
+  assert.equal(f.applied.length, 1)
+  f.release()
+  assert.equal(await pending, 'superseded')
+  await next
+  assert.equal((await f.store.waitForPersistence()).selectedProxy, 'Manual')
+  assert.equal(f.manager.getCurrentProfile().selectedProxy, 'Manual')
+})
+
+for (const fresh of ['Node-B', 'Node-C']) {
+  test('newer explicit offline setting survives cancellation: ' + fresh, async () => {
+    const { initSettingsStore } = loadService('services/SettingsStore.ts', {
+      electron: { app: { getPath: () => 'synthetic' } },
+      './JsonFileStorageAdapter': { JsonFileStorageAdapter: class {
+        async get() { return { selectedProxy: 'Node-A' } }
+        async set() {}
+      } },
+    })
+    const store = await initSettingsStore()
+    const f = await runtimeFixture('Node-A', store)
+    f.service.selectionWriteVersion = () => store.selectionWriteVersion
+    const gate = Promise.withResolvers()
+    const entered = Promise.withResolvers()
+    f.service.setSettings = async patch => {
+      const write = store.patch(patch)
+      entered.resolve()
+      await gate.promise
+      await write
+    }
+    const pending = f.service.setSelectedProxy('Node-B')
+    await entered.promise
+    await f.service.disconnect()
+    await store.patch({ selectedProxy: fresh })
+    gate.resolve()
+    assert.equal(await pending, 'superseded')
+    assert.equal((await store.waitForPersistence()).selectedProxy, fresh)
+    f.service.runPreflight = async () => {}
+    await f.service.connect()
+    assert.equal(f.manager.getCurrentProfile().selectedProxy, fresh)
+  })
+}

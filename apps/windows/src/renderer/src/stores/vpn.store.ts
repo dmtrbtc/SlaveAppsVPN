@@ -2,7 +2,7 @@ import { create } from 'zustand'
 import { subscribeWithSelector } from 'zustand/middleware'
 import type { VPNStatus, TrafficStats, VPNMode } from '@slave-vpn/shared'
 import { INITIAL_VPN_STATUS, EMPTY_TRAFFIC_STATS } from '@slave-vpn/shared'
-import type { VpnHealthPayload, ProxyEntry, BalancerState, BalancerMode } from '@shared/ipc/types'
+import type { WindowsVpnStatus, VpnHealthPayload, ProxyEntry, BalancerState, BalancerMode } from '@shared/ipc/types'
 import { vpnApi, settingsApi, events } from '../lib/api'
 import { IS_MOBILE } from '../lib/platform'
 import { CONNECTION_AUTO_GROUP, autoTargetUsesProxyGroup, planManualTarget } from './connection-target'
@@ -32,15 +32,15 @@ interface VpnStore {
   serverLatency: Record<string, number | null>
   serverLatencyUpdatedAt: number
 
-  connect: () => Promise<void>
+  connect: (signal?: AbortSignal) => Promise<void>
   disconnect: () => Promise<void>
-  maybeAutoConnect: () => Promise<void>
+  maybeAutoConnect: (signal?: AbortSignal) => Promise<void>
   setMode: (mode: VPNMode) => Promise<void>
-  fetchStatus: () => Promise<void>
+  fetchStatus: (signal?: AbortSignal) => Promise<void>
   setHealth: (health: VpnHealthPayload | null) => void
   setEngineVersion: (v: string | null) => void
-  fetchProxyList: () => Promise<void>
-  setProxy: (name: string) => Promise<void>
+  fetchProxyList: (signal?: AbortSignal) => Promise<void>
+  setProxy: (name: string) => Promise<'saved' | 'applied' | 'superseded' | 'mobile'>
   selectAuto: () => Promise<void>
   setBalancerEnabled: (enabled: boolean) => Promise<void>
   setBalancerMode: (mode: BalancerMode) => Promise<void>
@@ -72,6 +72,37 @@ function deriveConnectionMeta(
   return { connectionStartedAt, reconnectAttempts }
 }
 
+// Windows reports the observed node in status snapshots. Android reports it separately.
+let selectionSequence = 0
+
+function outdated(status: WindowsVpnStatus): boolean {
+  if (IS_MOBILE) return false
+  if (!status.selection) return selectionSequence > 0
+  return status.selection.sequence <= selectionSequence
+}
+
+function projectStatus(prev: VpnStore, status: WindowsVpnStatus) {
+  const snapshot = { status, ...deriveConnectionMeta(prev, status) }
+  if (IS_MOBILE) return snapshot
+  if (status.selection) {
+    selectionSequence = status.selection.sequence
+    const target = status.selection.target
+    if (target && target !== prev.selectedProxy) {
+      proxyEventGeneration++
+      lastProxyEvent = target
+    }
+  }
+  const leaf = status.state === 'connected' ? status.activeProxy : null
+  return { ...snapshot, selectedProxy: status.selection?.target ?? prev.selectedProxy, activeProxy: leaf && leaf !== AUTO_GROUP ? leaf : null }
+}
+
+// One Windows store per renderer. Later reads and selection events retire older reads.
+let statusReadGeneration = 0
+let connectGeneration = 0
+let selectionGeneration = 0
+let proxyEventGeneration = 0
+let lastProxyEvent: string | null = null
+
 export const useVpnStore = create<VpnStore>()(
   subscribeWithSelector((set, get) => ({
     status: INITIAL_VPN_STATUS,
@@ -87,27 +118,43 @@ export const useVpnStore = create<VpnStore>()(
     serverLatency: {},
     serverLatencyUpdatedAt: 0,
 
-    connect: async () => {
+    connect: async (signal) => {
+      if (signal?.aborted) return
       const state = get().status.state
       if (state === 'connecting' || state === 'connected') return
-      const now = Date.now()
-      set(s => ({
-        status: { ...s.status, state: 'connecting', lastError: null },
-        connectionStartedAt: now,
+      const { status, connectionStartedAt, reconnectAttempts } = get()
+      const attempt = ++connectGeneration
+      const ownsPending = () => attempt === connectGeneration && get().status.state === 'connecting'
+      set({
+        status: { ...status, state: 'connecting', lastError: null },
+        connectionStartedAt: Date.now(),
         reconnectAttempts: 0,
-      }))
+      })
+      // A synchronous subscriber can retire Bootstrap before IPC dispatch.
+      if (!ownsPending()) return
+      if (signal?.aborted) {
+        set({ status, connectionStartedAt, reconnectAttempts })
+        return
+      }
       try {
         await vpnApi.connect()
       } catch (err) {
+        // After dispatch the operation owns its optimistic state independently
+        // of Bootstrap. Failed reads do not supersede it, accepted snapshots do.
+        if (!ownsPending()) return
         const message = err instanceof Error ? err.message : String(err)
         set(s => ({ status: { ...s.status, state: 'error', lastError: message }, connectionStartedAt: null }))
       }
     },
 
     disconnect: async () => {
+      if (!IS_MOBILE) selectionGeneration++
       const state = get().status.state
       if (state === 'disconnecting' || state === 'disconnected') return
-      set(s => ({ status: { ...s.status, state: 'disconnecting', networkRecovery: null } }))
+      set(s => ({
+        status: { ...s.status, state: 'disconnecting', networkRecovery: null },
+        activeProxy: IS_MOBILE ? s.activeProxy : null,
+      }))
       try {
         await vpnApi.disconnect()
       } catch (err) {
@@ -121,15 +168,16 @@ export const useVpnStore = create<VpnStore>()(
     // we know both the live state and whether a connectable target exists. Guards:
     // only fire when disconnected AND a server is known — otherwise a fresh install
     // with no subscription would throw a "no server" error toast on every launch.
-    maybeAutoConnect: async () => {
+    maybeAutoConnect: async (signal) => {
+      if (signal?.aborted) return
       try {
         const settings = await settingsApi.get()
-        if (!settings.autoConnect) return
+        if (signal?.aborted || !settings.autoConnect) return
         const st = get()
         if (st.status.state !== 'disconnected' && st.status.state !== 'error') return
         const hasTarget = st.proxyList.length > 0 || !!st.selectedProxy
         if (!hasTarget) return
-        await get().connect()
+        await get().connect(signal)
       } catch {
         // Non-fatal — a failed auto-connect must never block app startup.
       }
@@ -140,12 +188,22 @@ export const useVpnStore = create<VpnStore>()(
       set(s => ({ status: { ...s.status, mode } }))
     },
 
-    fetchStatus: async () => {
+    fetchStatus: async (signal) => {
+      if (signal?.aborted) return
       try {
+        const previous = get().status
+        const generation = IS_MOBILE ? 0 : ++statusReadGeneration
         const status = await vpnApi.getStatus()
-        set(s => ({ status, ...deriveConnectionMeta(s, status) }))
+        if (signal?.aborted) return
+        if (!IS_MOBILE) {
+          if (outdated(status) || generation !== statusReadGeneration || get().status !== previous) return
+          if (previous.state === 'disconnecting' && status.state === 'connected') return
+        }
+        if (!IS_MOBILE && status.state !== previous.state) selectionGeneration++
+        connectGeneration++
+        set(s => projectStatus(s, status))
       } catch {
-        // Non-fatal
+        // Keep the last confirmed snapshot. Older pending reads stay retired.
       }
     },
 
@@ -153,9 +211,11 @@ export const useVpnStore = create<VpnStore>()(
 
     setEngineVersion: (v) => set({ engineVersion: v }),
 
-    fetchProxyList: async () => {
+    fetchProxyList: async (signal) => {
+      if (signal?.aborted) return
       try {
         const list = await vpnApi.getProxyList()
+        if (signal?.aborted) return
         set({ proxyList: list })
       } catch {
         // Non-fatal
@@ -164,25 +224,55 @@ export const useVpnStore = create<VpnStore>()(
 
     setProxy: async (name: string) => {
       const plan = planManualTarget(name, IS_MOBILE)
-      if (plan.disableDesktopBalancer) {
-        await vpnApi.setBalancerEnabled({ enabled: false })
-        const balancerState = await vpnApi.getBalancerState()
-        set({ balancerState })
-      }
-      const vpnState = get().status.state
-      if (vpnState === 'connected') {
+      if (IS_MOBILE) {
         await vpnApi.setProxy({ proxyName: plan.proxyName })
-      } else if (IS_MOBILE) {
-        // Android: settingsApi has no main process to read it on connect, so
-        // route through the bridge (it persists the choice + applies it on the
-        // next connect; the live-switch is a safe no-op while disconnected).
-        await vpnApi.setProxy({ proxyName: plan.proxyName })
-      } else {
-        await settingsApi.set({ selectedProxy: plan.proxyName })
+        set({ selectedProxy: plan.proxyName })
+        return 'mobile'
       }
-      // Commit the optimistic UI state only after the platform accepted the
-      // selection. Rejections propagate to the page and show an error toast.
-      set({ selectedProxy: plan.proxyName })
+
+      const state = get().status.state
+      if (state !== 'connected' && state !== 'disconnected' && state !== 'error') {
+        throw new Error('Дождитесь окончания переключения VPN.')
+      }
+      const attempt = ++selectionGeneration
+      const current = () => attempt === selectionGeneration && state === get().status.state
+      statusReadGeneration++
+      try {
+        if (plan.disableDesktopBalancer) {
+          await vpnApi.setBalancerEnabled({ enabled: false })
+          if (!current()) return 'superseded'
+          const balancerState = await vpnApi.getBalancerState()
+          if (!current()) return 'superseded'
+          if (balancerState?.enabled !== false) throw new Error('Ручной выбор не подтверждён.')
+          set({ balancerState })
+        }
+        if (!current()) return 'superseded'
+        const eventsBefore = proxyEventGeneration
+        if (state === 'connected') {
+          const receipt = await vpnApi.setProxy({ proxyName: plan.proxyName })
+          if (receipt) {
+            if (!current() || outdated(receipt) || receipt.state !== 'connected' ||
+              receipt.selection?.target !== name) return 'superseded'
+            // Delivery of the acknowledgement may precede its push. Accept the whole pair.
+            statusReadGeneration++
+            set(s => projectStatus(s, receipt))
+            return 'applied'
+          }
+          if (selectionSequence > 0) return 'superseded'
+        } else {
+          await settingsApi.set({ selectedProxy: plan.proxyName })
+        }
+        if (!current() || (eventsBefore !== proxyEventGeneration && lastProxyEvent !== name)) return 'superseded'
+        statusReadGeneration++
+        set({ selectedProxy: plan.proxyName })
+        return state === 'connected' ? 'applied' : 'saved'
+      } catch (error) {
+        if (!current()) return 'superseded'
+        if (error instanceof Error && error.message === '[IPC] Request timed out') {
+          throw new Error('Время ожидания истекло. Проверьте текущий сервер перед повтором.')
+        }
+        throw error
+      }
     },
 
     selectAuto: async () => {
@@ -190,6 +280,7 @@ export const useVpnStore = create<VpnStore>()(
         await get().setProxy(AUTO_GROUP)
         return
       }
+      selectionGeneration++
       await vpnApi.setBalancerEnabled({ enabled: true })
       const balancerState = await vpnApi.getBalancerState()
       set({ balancerState })
@@ -217,7 +308,11 @@ export const useVpnStore = create<VpnStore>()(
 
     subscribeToEvents: () => {
       const unsubStatus = events.onVpnStatus(status => {
-        set(s => ({ status, ...deriveConnectionMeta(s, status) }))
+        if (outdated(status)) return
+        if (!IS_MOBILE) statusReadGeneration++
+        if (!IS_MOBILE && status.state !== get().status.state) selectionGeneration++
+        connectGeneration++
+        set(s => projectStatus(s, status))
       })
       const unsubTraffic = events.onVpnTraffic(traffic => set({ traffic }))
       const unsubError = events.onVpnError(({ message }) => {
@@ -229,10 +324,16 @@ export const useVpnStore = create<VpnStore>()(
       const unsubHealth = events.onVpnHealth(health => set({ health }))
       const unsubBalancer = events.onBalancerState(balancerState => set({ balancerState }))
       const unsubProxyChanged = events.onProxyChanged(leaf => set(s => {
-        // A seeded value equal to AUTO_GROUP is the explicit target (the group),
-        // not a leaf — record the Auto selection but leave activeProxy for the
-        // real node once the core resolves it.
-        if (leaf === AUTO_GROUP) return { selectedProxy: AUTO_GROUP }
+        // Only the Android bridge and legacy, unversioned startup use leaf events.
+        if (!IS_MOBILE && selectionSequence > 0) return s
+        if (!IS_MOBILE) {
+          statusReadGeneration++
+          proxyEventGeneration++
+          lastProxyEvent = leaf
+        }
+        if (leaf === AUTO_GROUP) {
+          return IS_MOBILE ? { selectedProxy: AUTO_GROUP } : { selectedProxy: AUTO_GROUP, activeProxy: null }
+        }
         // The polled value is the REAL leaf node. In Auto mode keep the explicit
         // SLAVE-AUTO target intact (don't clobber it) and only record the leaf in
         // activeProxy; otherwise mirror it into both.

@@ -610,7 +610,10 @@ export interface ProxyEntry {
   group?: string      // which group this belongs to
 }
 
-export type VpnSetProxyResult = IpcResult<void>
+// Windows publishes a committed target separately from the observed leaf.
+export type SelectionSnapshot = { sequence: number; target: string | null }
+export type WindowsVpnStatus = VPNStatus & { selection?: SelectionSnapshot }
+export type VpnSetProxyResult = IpcResult<void | WindowsVpnStatus>
 export type VpnGetProxyListResult = IpcResult<ProxyEntry[]>
 
 // ─── Active connections (Mihomo /connections) ────────────────────────────────

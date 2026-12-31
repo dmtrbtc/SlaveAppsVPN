@@ -339,17 +339,16 @@ export function ServersPage() {
     if (connectingId || server.availability === 'offline') return
     setConnectingId(server.id)
     try {
-      // THE fix: actually select the tapped server. Previously this only called
-      // connect() — a no-op when already connected — so the choice never reached
-      // the store/bridge/core and traffic stayed on the default (EE).
-      // server.id === proxy name (servers map id from the proxy name).
-      await setProxy(server.id)
-      if (status.state !== 'connected') {
-        // Not connected yet → connect; the persisted selection is applied on start.
+      const result = await setProxy(server.id)
+      if (result === 'superseded') return
+      if (result === 'saved') {
+        // A saved target is not a connection receipt. Status events drive the active row.
+        notify({ type: 'info', title: 'Сервер выбран', message: 'Подключаемся…' })
+        await connect()
+      } else if (IS_MOBILE && status.state !== 'connected') {
         await connect()
         notify({ type: 'success', title: 'Подключение', message: `→ ${server.name}` })
       } else {
-        // Already connected → setProxy live-switched the active server.
         notify({ type: 'success', title: 'Сервер', message: `→ ${server.name}` })
       }
     } catch (err) {
@@ -364,10 +363,12 @@ export function ServersPage() {
     setConnectingId('SLAVE-AUTO')
     try {
       await selectAuto()
-      notify({ type: 'success', title: 'Автовыбор включён', message: 'Будет использован лучший доступный узел' })
+      notify(IS_MOBILE
+        ? { type: 'success', title: 'Автовыбор включён', message: 'Будет использован лучший доступный узел' }
+        : { type: 'success', title: 'Рекомендации включены', message: 'Для переключения выберите сервер вручную' })
       if (status.state !== 'connected') await connect()
     } catch (err) {
-      notify({ type: 'error', title: 'Ошибка автовыбора', message: err instanceof Error ? err.message : String(err) })
+      notify({ type: 'error', title: IS_MOBILE ? 'Ошибка автовыбора' : 'Не удалось включить рекомендации', message: err instanceof Error ? err.message : String(err) })
     } finally {
       setConnectingId(null)
     }
@@ -523,7 +524,9 @@ export function ServersPage() {
                 disabled={connectingId !== null}
               >
                 <Bot className="h-3.5 w-3.5" />
-                {connectingId === 'SLAVE-AUTO' ? 'Включение...' : autoActive ? 'Автовыбор включён' : 'Автовыбор'}
+                {connectingId === 'SLAVE-AUTO' ? 'Включение...'
+                  : status.state !== 'connected' ? 'Подключить и включить рекомендации'
+                  : autoActive ? 'Рекомендации включены' : 'Включить рекомендации'}
               </Button>
               {refreshButton}
             </div>
@@ -535,6 +538,12 @@ export function ServersPage() {
               {probing ? `Проверено ${latencyMap.size} из ${servers.length}` : probeError ?? (IS_MOBILE ? 'HTTPS-запрос через каждый сервер' : '')}
             </span>
           </div>
+
+          {status.state === 'error' && (
+            <p role="alert" className="mb-2 text-sm text-text-primary">
+              Не удалось подключиться. Проверьте состояние VPN на главном экране.
+            </p>
+          )}
 
           {/* Search + sort */}
           <div className="flex items-center gap-2 mb-2">
@@ -641,7 +650,7 @@ export function ServersPage() {
                   server={server}
                   liveLatency={latencyMap.get(server.name)}
                   isProbing={probing && !latencyMap.has(server.name)}
-                  isSelected={!autoActive && selectedProxy === server.id}
+                  isSelected={(!IS_MOBILE || !autoActive) && selectedProxy === server.id}
                   isActive={status.state === 'connected' && (activeProxy === server.id || status.serverName === server.name)}
                   isFav={serverFavorites.includes(server.id)}
                   isConnecting={connectingId === server.id}

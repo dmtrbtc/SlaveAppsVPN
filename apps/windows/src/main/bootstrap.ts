@@ -158,6 +158,7 @@ async function _bootstrap(safeModeFlag: boolean): Promise<void> {
     workingDir: engineConfig.workingDir,
     setSettings: async (patch) => { await settings.patch(patch) },
     waitForSettings: () => settings.waitForPersistence(),
+    selectionWriteVersion: () => settings.selectionWriteVersion,
   })
 
   recoveryCoordinator = new RecoveryCoordinator(runtimeManager)

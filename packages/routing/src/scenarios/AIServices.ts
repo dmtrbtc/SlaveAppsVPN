@@ -10,8 +10,9 @@ const AI_DOMAINS: readonly string[] = [
   // Google AI
   'gemini.google.com', 'bard.google.com', 'aistudio.google.com', 'ai.google.dev',
   'makersuite.google.com', 'generativelanguage.googleapis.com',
-  // Microsoft / Copilot
-  'copilot.microsoft.com', 'bing.com/chat',
+  // Microsoft / Copilot. Host-only routing cannot distinguish Bing /chat
+  // from ordinary Bing traffic; do not broaden that path to all of bing.com.
+  'copilot.microsoft.com',
   // Meta AI
   'meta.ai', 'llama.meta.com',
   // Mistral

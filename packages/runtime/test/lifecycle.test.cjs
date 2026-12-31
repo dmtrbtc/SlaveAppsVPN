@@ -113,3 +113,82 @@ for (const reconnectManually of [false, true]) test(`default crash retry respect
   assert.equal(restarts, reconnectManually ? 0 : 1)
   await manager.disconnect()
 })
+
+// A completed async engine operation is not publication authority after its
+// manager lifecycle has been superseded. Pause the successor to observe the
+// exact stale-completion window before it has a chance to clear/replace state.
+for (const successor of ['disconnect', 'dispose', 'connect']) {
+  test(`in-flight start cannot publish a retired profile before ${successor} finishes`, async () => {
+    const firstEntered = deferred(), firstRelease = deferred()
+    const secondEntered = deferred(), secondRelease = deferred()
+    const engine = {
+      getState: () => 'running', initialize: async () => {}, on: () => () => {},
+      start: async p => {
+        if (p.selectedProxy === 'Old') { firstEntered.resolve(); await firstRelease.promise }
+        else { secondEntered.resolve(); await secondRelease.promise }
+      },
+      stop: async () => { secondEntered.resolve(); await secondRelease.promise },
+      dispose: async () => { secondEntered.resolve(); await secondRelease.promise },
+    }
+    const manager = new RuntimeManager(() => engine)
+    await manager.initialize('mihomo', {})
+    const original = manager.connect(profile('Old'))
+    await firstEntered.promise
+    const superseding = successor === 'disconnect' ? manager.disconnect() : successor === 'dispose' ? manager.dispose() : manager.connect(profile('New'))
+    firstRelease.resolve(); await original; await secondEntered.promise
+    try {
+      assert.deepEqual({ profile: manager.getCurrentProfile(), hash: manager.getCurrentProfileHash(), desired: manager.isConnectionDesired() },
+        { profile: null, hash: null, desired: successor === 'connect' })
+    } finally { secondRelease.resolve(); await superseding }
+    if (successor === 'connect') {
+      assert.equal(manager.getCurrentProfile().selectedProxy, 'New')
+      assert.equal(typeof manager.getCurrentProfileHash(), 'string')
+    } else {
+      assert.equal(manager.getCurrentProfile(), null)
+      assert.equal(manager.getCurrentProfileHash(), null)
+    }
+  })
+  test(`in-flight update cannot replace last-known-good state before ${successor} finishes`, async () => {
+    const { manager, engine } = await setup()
+    const initialHash = manager.getCurrentProfileHash()
+    const firstEntered = deferred(), firstRelease = deferred()
+    const secondEntered = deferred(), secondRelease = deferred()
+    engine.updateProfile = async () => { firstEntered.resolve(); await firstRelease.promise; return 'hot' }
+    engine.stop = async () => { secondEntered.resolve(); await secondRelease.promise }
+    engine.dispose = async () => { secondEntered.resolve(); await secondRelease.promise }
+    engine.start = async () => { secondEntered.resolve(); await secondRelease.promise }
+    const original = manager.updateProfile(profile('Retired'))
+    await firstEntered.promise
+    const superseding = successor === 'disconnect' ? manager.disconnect() : successor === 'dispose' ? manager.dispose() : manager.connect(profile('New'))
+    firstRelease.resolve(); const result = await original; await secondEntered.promise
+    try {
+      // 'none' is the existing stale queued-operation sentinel, not a native ACK.
+      assert.deepEqual({ result, selected: manager.getCurrentProfile().selectedProxy, hash: manager.getCurrentProfileHash(), desired: manager.isConnectionDesired() },
+        { result: 'none', selected: 'SLAVE-AUTO', hash: initialHash, desired: successor === 'connect' })
+    } finally { secondRelease.resolve(); await superseding }
+    if (successor === 'connect') {
+      assert.equal(manager.getCurrentProfile().selectedProxy, 'New')
+      assert.notEqual(manager.getCurrentProfileHash(), initialHash)
+    } else {
+      assert.equal(manager.getCurrentProfile(), null)
+      assert.equal(manager.getCurrentProfileHash(), null)
+    }
+  })
+}
+
+test('current start and current update still publish owned applied metadata and normal reload result', async () => {
+  const engine = {
+    getState: () => 'running', initialize: async () => {}, on: () => () => {},
+    start: async p => { p.selectedProxy = 'EngineFallback' },
+    updateProfile: async () => 'hot', stop: async () => {}, dispose: async () => {},
+  }
+  const manager = new RuntimeManager(() => engine)
+  await manager.initialize('mihomo', {})
+  await manager.connect(profile('Requested'))
+  assert.equal(manager.getCurrentProfile().selectedProxy, 'EngineFallback')
+  const previous = manager.getCurrentProfileHash()
+  assert.equal(await manager.updateProfile(profile('Updated')), 'hot')
+  assert.notEqual(manager.getCurrentProfileHash(), previous)
+  assert.equal(manager.getCurrentProfile().selectedProxy, 'Updated')
+  await manager.dispose()
+})

@@ -55,8 +55,12 @@ export function registerVpnHandlers(): void {
   handleIpc(IpcChannel.VPN_SET_PROXY, z.object({ proxyName: z.string() }), async (payload) => {
     try {
       const runtime = services.resolve<RuntimeService>('runtime')
-      await runtime.setSelectedProxy(payload.proxyName)
-      return okResult(undefined)
+      const result = await runtime.setSelectedProxy(payload.proxyName)
+      if (result === 'auto') return errResult('PROXY_AUTO', 'Вместо запрошенного сервера выбран автоматический режим.')
+      if (result !== 'applied') return errResult('PROXY_SUPERSEDED', 'Выбор изменился. Проверьте текущий сервер.')
+      const snapshot = runtime.getStatus()
+      if (snapshot.selection?.target !== payload.proxyName) return errResult('PROXY_SUPERSEDED', 'Выбор изменился.')
+      return okResult(snapshot)
     } catch (err) {
       return errResult('SET_PROXY_ERROR', err instanceof Error ? err.message : String(err))
     }
