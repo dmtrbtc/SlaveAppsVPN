@@ -57,7 +57,6 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.InetAddress
-import java.util.Locale
 import kotlin.coroutines.resume
 
 class SlaveVpnService : VpnService() {
@@ -1037,7 +1036,7 @@ class SlaveVpnService : VpnService() {
                 val t = JSONObject(ClashBridge.getTraffic())
                 val down = t.optLong("down", 0L)
                 val up = t.optLong("up", 0L)
-                notify("↓ ${formatSpeed(down)}   ↑ ${formatSpeed(up)}")
+                notify(TrafficFormat.notificationLine(down, up))
             } catch (_: Exception) { }
         }
     }
@@ -1060,7 +1059,7 @@ class SlaveVpnService : VpnService() {
                         val t = JSONObject(ClashBridge.getTraffic())
                         val down = t.optLong("down", 0L)
                         val up = t.optLong("up", 0L)
-                        "↓ ${formatSpeed(down)}   ↑ ${formatSpeed(up)}"
+                        TrafficFormat.notificationLine(down, up)
                     } catch (_: Exception) { "" }
                     // Idle traffic produces the same "0 Б/с" line — skip the repost.
                     if (text.isNotEmpty() && text != lastText) {
@@ -1070,16 +1069,6 @@ class SlaveVpnService : VpnService() {
                 }
                 delay(2000)
             }
-        }
-    }
-
-    /** Human-readable bytes-per-second (Б/с, КБ/с, МБ/с). */
-    private fun formatSpeed(bytesPerSec: Long): String {
-        val b = if (bytesPerSec < 0) 0L else bytesPerSec
-        return when {
-            b < 1024L -> "$b Б/с"
-            b < 1024L * 1024L -> String.format(Locale.ROOT, "%.0f КБ/с", b / 1024.0)
-            else -> String.format(Locale.ROOT, "%.1f МБ/с", b / (1024.0 * 1024.0))
         }
     }
 

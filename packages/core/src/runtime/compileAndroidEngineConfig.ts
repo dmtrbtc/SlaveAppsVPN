@@ -37,7 +37,6 @@ export interface CompileAndroidEngineConfigInput {
   embeddedFinalMask?: boolean
   utlsFingerprint?: string
   nodeFingerprints?: Record<string, string>
-  realityCompatibilityNode?: string | null
   dohProvider: DohProviderSetting
   dnsPreset?: DnsPresetName
   dnsStrategy?: DnsStrategyName
@@ -163,7 +162,6 @@ export async function compileAndroidEngineConfig(
     settings: generatorSettings,
     utlsFingerprint: input.utlsFingerprint ?? 'randomized',
     ...(input.nodeFingerprints ? { nodeFingerprints: input.nodeFingerprints } : {}),
-    realityCompatibilityNode: input.realityCompatibilityNode ?? null,
     onMldsa65Sanitized: (nodes) => {
       for (const node of nodes) {
         mldsa65Warnings.push(

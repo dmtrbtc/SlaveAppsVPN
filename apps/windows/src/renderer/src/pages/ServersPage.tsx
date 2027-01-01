@@ -8,6 +8,7 @@ import { Segmented } from '../components/ui/segmented'
 import { LoadingState, ErrorState, EmptyState } from '../components/ui/states'
 import { cn, countryFlagEmoji } from '../lib/utils'
 import { resolveNodeLatency } from '../lib/node-latency'
+import { effectiveAvailability, type NodeHealth } from '../lib/server-health'
 import { useServers } from '../hooks/useServers'
 import { useSettings, useSettingsMutation } from '../hooks/useSettings'
 import {
@@ -17,6 +18,7 @@ import {
   selectActiveProxy,
   selectAutoMode,
   selectBalancerState,
+  selectServerHealth,
 } from '../stores/vpn.store'
 import { useUIStore } from '../stores/ui.store'
 import { IS_MOBILE } from '../lib/platform'
@@ -101,6 +103,7 @@ function LatencyDisplay({ ms, probing, measured }: { ms: number | null; probing?
 interface ServerRowProps {
   server: Server
   liveLatency: number | null | undefined
+  health?: NodeHealth | undefined
   isProbing: boolean
   isSelected: boolean
   isActive: boolean
@@ -110,10 +113,11 @@ interface ServerRowProps {
   onFav: (e: React.MouseEvent) => void
 }
 
-function ServerRow({ server, liveLatency, isProbing, isSelected, isActive, isFav, isConnecting, onSelect, onFav }: ServerRowProps) {
+function ServerRow({ server, liveLatency, health, isProbing, isSelected, isActive, isFav, isConnecting, onSelect, onFav }: ServerRowProps) {
   const flag = countryFlagEmoji(server.countryCode)
-  const avail = AVAILABILITY_BADGE[server.availability]
-  const isOffline = server.availability === 'offline'
+  const availability = effectiveAvailability(server, health)
+  const avail = AVAILABILITY_BADGE[availability]
+  const isOffline = availability === 'offline'
   const badges = protocolBadges(server)
   const displayLatency = resolveNodeLatency(liveLatency, server.latencyMs)
 
@@ -277,21 +281,10 @@ export function ServersPage() {
   const activeProxy = useVpnStore(selectActiveProxy)
   const autoMode = useVpnStore(selectAutoMode)
   const balancerState = useVpnStore(selectBalancerState)
+  const serverHealth = useVpnStore(selectServerHealth)
   const autoActive = IS_MOBILE ? autoMode : (balancerState?.enabled ?? false)
-  const compatibilityNode = settings?.realityCompatibilityNode
-  const realityTarget = servers.find(s => s.id === selectedProxy && s.securityType === 'reality' && s.proxyType === 'vless')
   const fingerprintTarget = servers.find(s => s.id === selectedProxy &&
     (s.securityType === 'reality' || s.securityType === 'tls'))
-  const canChangeCompatibility = status.state === 'disconnected' && !connectingId && !settingsMutation.isPending
-
-  const changeCompatibility = async (node: string | null): Promise<void> => {
-    try {
-      await settingsMutation.mutateAsync({ realityCompatibilityNode: node })
-      notify({ type: 'success', title: node ? 'Тестовый режим включён' : 'Обычная защита восстановлена', message: 'Настройка применится при следующем подключении' })
-    } catch (err) {
-      notify({ type: 'error', title: 'Настройка не сохранена', message: err instanceof Error ? err.message : String(err) })
-    }
-  }
 
   const changeNodeFingerprint = async (name: string, value: string): Promise<void> => {
     const nodeFingerprints = { ...settings?.nodeFingerprints }
@@ -336,7 +329,7 @@ export function ServersPage() {
   }, [servers, search, sortKey, protocolFilter, serverFavorites, latencyMap])
 
   const handleSelect = async (server: Server) => {
-    if (connectingId || server.availability === 'offline') return
+    if (connectingId || effectiveAvailability(server, serverHealth[server.name]) === 'offline') return
     setConnectingId(server.id)
     try {
       const result = await setProxy(server.id)
@@ -375,8 +368,7 @@ export function ServersPage() {
   }
 
   const showFingerprint = settings && fingerprintTarget && !autoActive && (IS_MOBILE || settings.selectedEngine === 'mihomo')
-  const showCompatibility = settings && (IS_MOBILE || settings.selectedEngine === 'mihomo') && (realityTarget || compatibilityNode)
-  const hasDiagnostics = Boolean(showFingerprint || showCompatibility)
+  const hasDiagnostics = Boolean(showFingerprint)
   const diagnostics = (
     <>
       {showFingerprint && (
@@ -402,24 +394,7 @@ export function ServersPage() {
         </section>
       )}
 
-      {showCompatibility && (
-        <section className={cn('text-[12px]', IS_MOBILE ? 'py-2' : 'border-b border-border px-6 py-3')} aria-label="Совместимость REALITY">
-          <p className="font-medium">Совместимость с Hiddify — экспериментальный режим</p>
-          <p className="text-text-muted mt-1">
-            Только для ноды «{compatibilityNode || realityTarget?.name}». Отключает ML-KEM,
-            дробление рукопожатия и дополнительную проверку pqv. Основная проверка REALITY сохраняется.
-            Работоспособность не гарантируется. Для изменения отключите VPN.
-          </p>
-          <Button
-            className={cn('mt-2', IS_MOBILE && 'h-auto min-h-9 whitespace-normal py-1.5 text-left')}
-            variant="ghost"
-            disabled={!canChangeCompatibility || (!compatibilityNode && autoActive)}
-            onClick={() => void changeCompatibility(compatibilityNode ? null : realityTarget?.name ?? null)}
-          >
-            {compatibilityNode ? 'Отключить тестовый режим и вернуть pqv' : 'Включить для этой ноды без проверки pqv'}
-          </Button>
-        </section>
-      )}
+
     </>
   )
   const probeButton = (
@@ -649,6 +624,7 @@ export function ServersPage() {
                 <ServerRow
                   server={server}
                   liveLatency={latencyMap.get(server.name)}
+                  health={serverHealth[server.name]}
                   isProbing={probing && !latencyMap.has(server.name)}
                   isSelected={(!IS_MOBILE || !autoActive) && selectedProxy === server.id}
                   isActive={status.state === 'connected' && (activeProxy === server.id || status.serverName === server.name)}

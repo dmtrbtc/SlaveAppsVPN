@@ -30,6 +30,8 @@ interface VpnStore {
   // Live latency map populated from EVENT_SERVER_LATENCY — shared by
   // ServersPage, ConnectionTargetSelector, and any future UI that needs it.
   serverLatency: Record<string, number | null>
+  /** Per-node health from probe telemetry: score, failure streak, quarantine. */
+  serverHealth: Record<string, { score: number; consecutiveFailures: number; quarantined: boolean }>
   serverLatencyUpdatedAt: number
 
   connect: (signal?: AbortSignal) => Promise<void>
@@ -116,6 +118,7 @@ export const useVpnStore = create<VpnStore>()(
     selectedProxy: null,
     activeProxy: null,
     serverLatency: {},
+    serverHealth: {},
     serverLatencyUpdatedAt: 0,
 
     connect: async (signal) => {
@@ -341,13 +344,27 @@ export const useVpnStore = create<VpnStore>()(
         return { selectedProxy: leaf, activeProxy: leaf }
       }))
       const unsubLatency = events.onServerLatency(payload => {
-        set(s => ({
-          serverLatency: {
-            ...s.serverLatency,
-            [payload.proxyName]: payload.success ? payload.latencyMs : null,
-          },
-          serverLatencyUpdatedAt: Date.now(),
-        }))
+        set(s => {
+          const nextHealth = { ...s.serverHealth }
+          const { score, consecutiveFailures, quarantinedUntil } = payload
+          if (typeof score === 'number' && Number.isFinite(score) &&
+              typeof consecutiveFailures === 'number' && Number.isInteger(consecutiveFailures) && consecutiveFailures >= 0 &&
+              (quarantinedUntil === null || (typeof quarantinedUntil === 'number' && Number.isFinite(quarantinedUntil)))) {
+            nextHealth[payload.proxyName] = {
+              score,
+              consecutiveFailures,
+              quarantined: quarantinedUntil !== null && quarantinedUntil > Date.now(),
+            }
+          } else {
+            // A latency sample without health metadata is not evidence of healthy/unhealthy state.
+            delete nextHealth[payload.proxyName]
+          }
+          return {
+            serverLatency: { ...s.serverLatency, [payload.proxyName]: payload.success ? payload.latencyMs : null },
+            serverHealth: nextHealth,
+            serverLatencyUpdatedAt: Date.now(),
+          }
+        })
       })
       return () => {
         unsubStatus()
@@ -374,5 +391,6 @@ export const selectBalancerState = (s: VpnStore) => s.balancerState
 export const selectSelectedProxy = (s: VpnStore) => s.selectedProxy
 export const selectActiveProxy = (s: VpnStore) => s.activeProxy
 export const selectServerLatency = (s: VpnStore) => s.serverLatency
+export const selectServerHealth = (s: VpnStore) => s.serverHealth
 // True when the user picked the autobalancer (SLAVE-AUTO) rather than a fixed node.
 export const selectAutoMode = (s: VpnStore) => s.selectedProxy === AUTO_GROUP

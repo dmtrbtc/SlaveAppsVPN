@@ -189,7 +189,9 @@ function ConnectivityPanel({ info }: { info: VPNConnectivityInfo }) {
       <div className="flex items-center justify-around py-1">
         <StatusDot ok={info.processAlive}  label="Process" />
         <StatusDot ok={info.apiResponding}  label="API" />
-        <StatusDot ok={info.tunAvailable}   label="TUN" />
+        {info.tunAvailable === null
+          ? <span className="text-xs text-text-muted">TUN выкл.</span>
+          : <StatusDot ok={info.tunAvailable} label="TUN" />}
         <StatusDot ok={info.dnsOk}          label="DNS" />
         <StatusDot ok={info.connectivityOk} label="Сеть" />
         <StatusDot ok={info.trafficActive}  label="Трафик" />

@@ -60,7 +60,6 @@ export function diffConnectionProfiles(
     'dnsProfile',
     'routingPolicy',
     'utlsFingerprint',
-    'realityCompatibilityNode',
     'nodeFingerprints',
   ]
   return fields.filter((field) => {

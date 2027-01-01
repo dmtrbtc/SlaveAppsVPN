@@ -72,6 +72,7 @@ export const SettingsSetSchema = z
     apiBaseUrl: z.string().url().max(512).optional(),
     telegramBotUsername: z.string().max(64).optional(),
     devMode: z.boolean().optional(),
+    nodeGeoLookupEnabled: z.boolean().optional(),
     selectedEngine: z.enum(['mihomo', 'singbox', 'xray']).optional(),
     dnsPreset: z.enum(['secure', 'balanced', 'performance', 'minimal', 'custom']).optional(),
     dnsStrategy: z.enum(['prefer_ipv4', 'ipv4_only', 'prefer_ipv6', 'ipv6_only']).optional(),
@@ -84,7 +85,6 @@ export const SettingsSetSchema = z
     selectedProxy: z.string().nullable().optional(),
     utlsFingerprint: z.enum(['randomized', 'random', 'chrome', 'firefox', 'safari', 'edge', 'ios', 'android', '360', 'qq']).optional(),
     nodeFingerprints: z.record(z.string().min(1).max(512), z.enum(['chrome', 'firefox', 'safari', 'edge', 'ios', 'android', '360', 'qq'])).optional(),
-    realityCompatibilityNode: z.string().min(1).max(512).nullable().optional(),
     splitProcessList: z.array(z.string()).optional(),
     enabledScenarios: z.array(z.string()).optional(),
     // «Свои правила» — user per-domain routing overrides. Domain length per

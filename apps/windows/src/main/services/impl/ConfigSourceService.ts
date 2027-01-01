@@ -104,7 +104,16 @@ class ConfigSourceService {
   private serverListCache: { at: number; entries: ServerListEntry[] } | null = null
   private readonly SERVER_LIST_TTL_MS = 60_000
 
+  private serverListRevision = 0
+  private readonly clearListeners = new Set<() => void>()
+
+  onCleared(listener: () => void): () => void {
+    this.clearListeners.add(listener)
+    return () => { this.clearListeners.delete(listener) }
+  }
+
   invalidateServerListCache(): void {
+    this.serverListRevision++
     this.serverListCache = null
   }
 
@@ -257,6 +266,8 @@ class ConfigSourceService {
 
   clear(): void {
     getSecureStorage().delete(STORAGE_KEY)
+    this.invalidateServerListCache()
+    for (const listener of this.clearListeners) listener()
     getLogger().info('Config source cleared')
   }
 
@@ -292,7 +303,9 @@ class ConfigSourceService {
     if (this.serverListCache && Date.now() - this.serverListCache.at < this.SERVER_LIST_TTL_MS) {
       return this.serverListCache.entries
     }
+    const revision = this.serverListRevision
     const entries = await this.computeServerList()
+    if (revision !== this.serverListRevision) return []
     this.serverListCache = { at: Date.now(), entries }
     return entries
   }

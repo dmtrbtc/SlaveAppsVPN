@@ -223,6 +223,7 @@ export interface AppSettings {
   apiBaseUrl: string
   telegramBotUsername: string
   devMode: boolean
+  nodeGeoLookupEnabled: boolean
   updateChannel: 'stable' | 'beta'
   selectedEngine: SelectedEngine
   // New settings fields
@@ -249,7 +250,6 @@ export interface AppSettings {
   // handshake — anti-DPI baseline since ТСПУ behavioural filtering (2026).
   utlsFingerprint: UtlsFingerprintName
   nodeFingerprints?: Record<string, string>
-  realityCompatibilityNode?: string | null
 }
 
 export type UtlsFingerprintName =
@@ -367,7 +367,7 @@ export interface VpnHealthPayload {
   connectivityOk: boolean
   dnsOk: boolean
   trafficActive: boolean
-  tunAvailable: boolean
+  tunAvailable: boolean | null
   checkedAt: number
 }
 
@@ -491,6 +491,8 @@ export interface ServerLatencyPayload {
   latencyMs: number | null     // null = failed
   success: boolean
   score?: number               // 0-100 health score, when available
+  consecutiveFailures?: number // real health telemetry, omitted when unavailable
+  quarantinedUntil?: number | null // real health telemetry, omitted when unavailable
 }
 
 // ─── Connectivity snapshot ───────────────────────────────────────────────────
@@ -499,7 +501,7 @@ export interface VPNConnectivityInfo {
   engineState: string          // RuntimeState: idle|starting|running|stopping|crashed|error
   processAlive: boolean
   apiResponding: boolean
-  tunAvailable: boolean
+  tunAvailable: boolean | null
   connectivityOk: boolean
   dnsOk: boolean
   trafficActive: boolean

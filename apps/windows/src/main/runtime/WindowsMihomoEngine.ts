@@ -6,8 +6,7 @@ import { VPN } from '@slave-vpn/shared'
 import type { EngineInitConfig, TunHooks, EngineType } from '@slave-vpn/runtime'
 import { getGeoUpdaterService } from '../services/GeoUpdaterService'
 
-// Mihomo names its WinTUN adapter 'Mihomo' (from tun.device in config).
-// We check netsh interface list for a live adapter with that name.
+// An external address on the expected interface is presence evidence only.
 export function checkNetworkAdapterAvailable(name: string): boolean {
   const adapters = networkInterfaces()
   const key = Object.keys(adapters).find(candidate => candidate.toLowerCase() === name.toLowerCase())
@@ -15,9 +14,10 @@ export function checkNetworkAdapterAvailable(name: string): boolean {
 }
 
 class WindowsTunHooks implements TunHooks {
+  constructor(private readonly device: string) {}
+
   async checkTunAvailability(): Promise<boolean> {
-    // Primary: verify the WinTUN adapter named 'Mihomo' actually exists in Windows
-    return checkNetworkAdapterAvailable('Mihomo')
+    return checkNetworkAdapterAvailable(this.device)
   }
 
   async ensureTunDriver(): Promise<void> {
@@ -38,6 +38,8 @@ export function createWindowsEngineConfig(
   apiSecret: string,
   engineType: EngineType = 'mihomo',
 ): EngineInitConfig {
+  // Match ConfigGenerator's tun.device and generateSingboxConfig's interface_name.
+  const device = engineType === 'mihomo' ? 'Mihomo' : engineType === 'singbox' ? 'slave-tun' : undefined
   const layout = ENGINE_LAYOUT[engineType] ?? ENGINE_LAYOUT.mihomo
   const resourcesPath = process.resourcesPath ?? path.dirname(process.execPath)
   // layout.binary comes from the hardcoded ENGINE_LAYOUT table; resolve the
@@ -131,9 +133,7 @@ export function createWindowsEngineConfig(
     workingDir: path.join(userDataPath, layout.workingDir),
     apiPort: VPN.MIHOMO_API_PORT,
     apiSecret,
-    // TUN hooks are mihomo-specific; sing-box manages its own TUN adapter.
-    // We keep checking wintun.dll presence as a generic sanity check.
-    tunHooks: new WindowsTunHooks(),
+    ...(device ? { tunHooks: new WindowsTunHooks(device) } : {}),
     ...(rulesExist ? { rulesDir } : {}),
     ...mihomoGeoPaths,
     ...(mergeGeoSiteDats.length > 0 ? { mergeGeoSiteDats } : {}),

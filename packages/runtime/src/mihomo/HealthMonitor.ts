@@ -17,6 +17,7 @@ const CONNECTIVITY_CHECK_URLS = [
 
 export interface HealthMonitorConfig {
   mixedPort: number
+  tunEnabled: boolean
   tunHooks?: TunHooks
 }
 
@@ -190,8 +191,9 @@ export class HealthMonitor {
     }
   }
 
-  private async checkTun(): Promise<boolean> {
-    if (!this.config?.tunHooks) return true
+  private async checkTun(): Promise<boolean | null> {
+    if (this.config?.tunEnabled === false) return null
+    if (!this.config?.tunHooks) return false
     try {
       return await this.config.tunHooks.checkTunAvailability()
     } catch {

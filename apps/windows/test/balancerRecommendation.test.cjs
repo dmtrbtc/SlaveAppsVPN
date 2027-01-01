@@ -104,6 +104,7 @@ function fixture(mobile = false, initial = 'manual', state = 'connected', timers
       [prefix + 'lib/utils']: { cn: (...parts) => parts.filter(Boolean).join(' '), countryFlagEmoji: () => '' },
       [prefix + 'lib/platform']: platform, [prefix + 'lib/api']: api,
       [prefix + 'lib/node-latency']: load('renderer/src/lib/node-latency.ts'),
+      [prefix + 'lib/server-health']: load('renderer/src/lib/server-health.ts'),
       [prefix + 'stores/vpn.store']: { ...store, useVpnStore: selector => selector(getState()) },
       [prefix + 'stores/ui.store']: { useUIStore: selector => selector ? selector(ui) : ui },
       '../hooks/useServers': { useServers: () => ({ data: nodes }) },
@@ -774,3 +775,187 @@ for (const next of ['observe', 'disconnect', 'Node-A', 'SLAVE-AUTO']) {
     assert.ok(ui.notices.every(n => n.type !== 'success'))
   })
 }
+
+test('a stopped manual probe cannot publish state into the restarted Windows service', async () => {
+  const f = fixture()
+  f.service.configure(['Node-A'])
+  await f.service.setEnabled(true)
+  const pending = f.service.probeAll()
+  await tick()
+  f.service.stop()
+  f.service.configure(['Node-B'])
+  await f.service.setEnabled(true)
+  const before = f.events.length
+  await f.finish()
+  await pending
+  const publications = f.events.slice(before)
+  assert.deepEqual(publications.map(([channel, state]) => [channel, state.currentBest]),
+    [[C.EVENT_BALANCER_STATE, 'Node-B']])
+  assert.deepEqual(f.service.getState().nodes.map(n => n.name), ['Node-B'])
+})
+
+test('late enable cannot rearm a stopped service after delayed name lookup', async () => {
+  const f = fixture()
+  const lookup = Promise.withResolvers()
+  f.service.configure([])
+  f.service.setProxyNamesProvider(() => lookup.promise)
+  const enabling = f.service.setEnabled(true)
+  f.service.stop()
+  const before = f.events.length
+  lookup.resolve(['Node-A'])
+  await enabling
+  await f.finish()
+  assert.equal(f.events.length, before)
+  assert.deepEqual(f.service.getState().nodes, [])
+})
+
+test('new disable owns the Windows settings after an older enable returns', async t => {
+  const f = fixture()
+  const lookup = Promise.withResolvers()
+  f.service.configure([])
+  f.service.setProxyNamesProvider(() => lookup.promise)
+  const persisted = []
+  const handlers = new Map()
+  const { registerBalancerHandlers } = load('main/ipc/handlers/balancer.handler.ts', {
+    '../../../shared/ipc/channels': channels,
+    zod: require('zod'),
+    '../../../shared/ipc/types': {okResult:data=>({ok:true,data}),errResult:(code,message)=>({ok:false,code,message})},
+    '../registry': { handleIpc: (name, _schema, handler) => handlers.set(name,handler) },
+    '../../services/NodeBalancerService': {getNodeBalancerService: () => f.service},
+    '../../services/runtimeApiSecret': { getRuntimeApiSecret: () => 'synthetic' },
+    '../../services/SettingsStore': {getSettingsStore: () => ({
+      patch: async ({balancerEnabled}) => {persisted.push(balancerEnabled)}
+    })},
+    '../../../shared/ipc/schemas': {},
+    '@slave-vpn/shared': {VPN:{MIHOMO_API_PORT:0}},
+  })
+  registerBalancerHandlers()
+  const toggle = handlers.get(C.VPN_SET_BALANCER_ENABLED)
+  const older = toggle({enabled:true})
+  const newer = await toggle({enabled:false})
+  assert.equal(newer.ok,true)
+  const before = f.events.length
+  assert.deepEqual(persisted,[false])
+  lookup.resolve(['Node-A'])
+  const oldResult = await older
+  await f.finish()
+  const result = {enabled:f.service.getState().enabled, lateEvents:f.events.length-before, persisted, oldResult}
+  t.diagnostic(JSON.stringify(result))
+  assert.deepEqual(persisted,[false])
+  assert.equal(result.enabled,false)
+  assert.equal(result.lateEvents,0)
+})
+
+// Exercise the registered IPC handler and the actual tray action without starting Electron.
+function toggleFixture(write = async () => {}) {
+  const f = fixture()
+  const persisted = [], paints = [], handlers = new Map()
+  const settings = { patch({ balancerEnabled }) {
+    persisted.push(balancerEnabled)
+    return write(balancerEnabled)
+  }}
+  load('main/ipc/handlers/balancer.handler.ts', {
+    '../../../shared/ipc/channels': channels,
+    zod: require('zod'),
+    '../../../shared/ipc/types': load('shared/ipc/types.ts'),
+    '../registry': { handleIpc: (name, _schema, handler) => handlers.set(name, handler) },
+    '../../services/NodeBalancerService': { getNodeBalancerService: () => f.service },
+    '../../services/runtimeApiSecret': { getRuntimeApiSecret: () => 'synthetic' },
+    '../../services/SettingsStore': { getSettingsStore: () => settings },
+    '../../../shared/ipc/schemas': {},
+    '@slave-vpn/shared': { VPN: { MIHOMO_API_PORT: 0 } },
+  }).registerBalancerHandlers()
+  const source = fs.readFileSync(path.resolve(__dirname, '../src/main/bootstrap.ts'), 'utf8')
+  const tree = ts.createSourceFile('bootstrap.ts', source, ts.ScriptTarget.Latest, true)
+  const actions = []
+  function find(node) {
+    if (ts.isCallExpression(node) && node.expression.getText(tree) === 'setTrayActions') {
+      actions.push(...node.arguments[0].properties.filter(p => p.name?.getText(tree) === 'setBalancerEnabled'))
+    }
+    ts.forEachChild(node, find)
+  }
+  find(tree)
+  assert.equal(actions.length, 1)
+  const action = ts.transpile('const toggle = ' + actions[0].initializer.getText(tree),
+    { target: ts.ScriptTarget.ES2022 })
+  const tray = new Function('balancer', 'settings', 'updateTrayBalancer', action + '\nreturn toggle')(
+    f.service, settings, value => paints.push(value))
+  return { ...f, persisted, paints, tray, ipc: enabled => handlers.get(C.VPN_SET_BALANCER_ENABLED)({ enabled }) }
+}
+
+test('toggle ownership: late tray lookup cannot write or repaint after IPC disable', async () => {
+  const f = toggleFixture()
+  const lookup = Promise.withResolvers()
+  f.service.configure([])
+  f.service.setProxyNamesProvider(() => lookup.promise)
+  const old = f.tray(true)
+  assert.equal((await f.ipc(false)).ok, true)
+  lookup.resolve(['Node-A'])
+  await old
+  assert.deepEqual(f.persisted, [false])
+  assert.deepEqual(f.paints, [])
+  assert.equal(f.service.getState().enabled, false)
+  await f.finish()
+})
+
+test('toggle ownership: enable/disable/enable keeps the newest same-value tray choice', async () => {
+  const f = toggleFixture()
+  const lookup = Promise.withResolvers()
+  f.service.configure([])
+  f.service.setProxyNamesProvider(() => lookup.promise)
+  const old = f.ipc(true)
+  await f.tray(false)
+  f.service.configure(['Node-B'])
+  await f.tray(true)
+  lookup.resolve(['Node-A'])
+  const result = await old
+  assert.equal(result.ok, false)
+  assert.equal(result.error.code, 'BALANCER_SUPERSEDED')
+  assert.deepEqual(f.persisted, [false, true])
+  assert.deepEqual(f.paints, [false, true])
+  await f.finish()
+  assert.equal(f.service.getState().currentBest, 'Node-B')
+})
+
+for (const reject of [false, true]) {
+  test('toggle ownership: superseded IPC persistence, reject=' + reject, async () => {
+    const disk = Promise.withResolvers()
+    const f = toggleFixture(value => value ? Promise.resolve() : disk.promise)
+    const old = f.ipc(false)
+    await tick()
+    assert.deepEqual(f.persisted, [false])
+    await f.tray(true)
+    if (reject) disk.reject(new Error('old write failed'))
+    else disk.resolve()
+    const result = await old
+    assert.equal(result.ok, false)
+    assert.equal(result.error.code, 'BALANCER_SUPERSEDED')
+    assert.deepEqual(f.persisted, [false, true])
+    assert.deepEqual(f.paints, [true])
+    await f.finish()
+  })
+}
+
+test('toggle ownership: delayed tray acknowledgement cannot repaint over disable', async () => {
+  const disk = Promise.withResolvers()
+  const f = toggleFixture(value => value ? disk.promise : Promise.resolve())
+  const old = f.tray(true)
+  await tick()
+  const current = f.ipc(false)
+  disk.resolve()
+  await old
+  assert.equal((await current).ok, true)
+  assert.deepEqual(f.persisted, [true, false])
+  assert.deepEqual(f.paints, [])
+  await f.finish()
+})
+
+test('toggle ownership: current persistence rejection reaches IPC and tray', async () => {
+  const f = toggleFixture(async () => { throw new Error('disk failed') })
+  const result = await f.ipc(false)
+  assert.equal(result.ok, false)
+  assert.equal(result.error.code, 'BALANCER_ERROR')
+  await assert.rejects(f.tray(true), /disk failed/)
+  assert.deepEqual(f.paints, [])
+  await f.finish()
+})

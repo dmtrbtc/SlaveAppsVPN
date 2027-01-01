@@ -15,7 +15,7 @@ export interface ConnectionHealth {
   score: number
   dnsOk: boolean
   connectivityOk: boolean
-  tunAvailable: boolean
+  tunAvailable: boolean | null
   apiResponding: boolean
   trafficActive: boolean
   checkedAt: number
@@ -24,7 +24,7 @@ export interface ConnectionHealth {
 // Weights reflect user-visible impact severity.
 // processAlive+apiResponding = engine functioning
 // connectivityOk+dnsOk = user can browse
-// tunAvailable = full traffic capture
+// tunAvailable = expected adapter observed
 // trafficActive = confirming active data flow
 function computeScore(h: VpnHealthPayload): number {
   return (
@@ -47,7 +47,7 @@ export function deriveConnectionHealth(h: VpnHealthPayload): ConnectionHealth {
     state = 'provider_unreachable'
   } else if (!h.dnsOk) {
     state = 'dns_failure'
-  } else if (!h.tunAvailable) {
+  } else if (h.tunAvailable === false) {
     state = 'tunnel_unstable'
   } else if (score < 80) {
     state = 'degraded'

@@ -1,6 +1,7 @@
+import { Startup, StartupCancelled } from '../engine/Startup'
 import fs from 'fs/promises'
 import path from 'path'
-import { sleep, VPN, EMPTY_TRAFFIC_STATS } from '@slave-vpn/shared'
+import { VPN, EMPTY_TRAFFIC_STATS } from '@slave-vpn/shared'
 import { generateSingboxConfig, getSingboxSelectGroup } from '@slave-vpn/config'
 import { RuntimeStateMachine } from '../state/RuntimeStateMachine'
 import { EngineEventBus } from './EngineEvents'
@@ -15,12 +16,15 @@ import { TrafficMonitor } from '../mihomo/TrafficMonitor'
 import { connectionProfilesEqual } from '../profile/ConnectionProfileFingerprint'
 
 const API_READY_TIMEOUT_MS = 20_000  // sing-box can be slower on first start (cert generation etc.)
-const API_POLL_INTERVAL_MS = 500
 const CONFIG_FILENAME = 'config.json'
 
 export class SingboxEngine implements VPNEngine {
   readonly engineType = 'singbox' as const
 
+  private startup: Startup | null = null
+  private processGeneration = 0
+  private cancellationRevision = 0
+  private shutdowns = 0
   private _engineVersion: string | null = null
   private readonly fsm = new RuntimeStateMachine()
   private readonly events = new EngineEventBus()
@@ -56,6 +60,33 @@ export class SingboxEngine implements VPNEngine {
       throw new Error(`Cannot start engine in state: ${state}`)
     }
 
+    if (this.shutdowns > 0) throw new Error('Engine shutdown in progress')
+    if (this.startup) throw new Error('Connection already in progress')
+    const startup = new Startup('Sing-box clash_api did not become ready within timeout')
+    this.startup = startup
+    try {
+      await this.startOwned(profile, startup)
+    } finally {
+      startup.finish()
+      if (this.startup === startup) this.startup = null
+    }
+  }
+
+  cancelStartup(reason: 'stop' | 'replace'): void {
+    ++this.cancellationRevision
+    this.startup?.cancel()
+    // A queued or direct stop owns cleanup. A replacement needs the old
+    // startup to finish its own cleanup before the next start can run.
+    if (reason === 'stop') this.startup = null
+  }
+
+  private async startOwned(profile: ConnectionProfile, startup: Startup): Promise<void> {
+    const state = this.fsm.state
+    // Never overwrite the config of a process whose exit has not been proved.
+    if (this.processManager.getPid() !== null) {
+      await this.processManager.kill('intentional')
+      startup.check()
+    }
     if (state === 'error') {
       this.fsm.transition('idle', 'error_reset')
       this.events.emit('stateChanged', { state: 'idle' })
@@ -67,6 +98,7 @@ export class SingboxEngine implements VPNEngine {
 
     try {
       await this.writeConfig(profile)
+      startup.check()
 
       this.processManager.configure({
         binaryPath: this.initConfig!.binaryPath,
@@ -76,24 +108,31 @@ export class SingboxEngine implements VPNEngine {
         apiSecret: this.initConfig!.apiSecret,
       })
 
+      const generation = ++this.processGeneration
       await this.processManager.spawn((reason, code) => {
+        if (generation !== this.processGeneration) return
+        startup.cancel(new Error('Engine exited during startup'))
         this.onProcessExit(reason, code)
       })
 
-      await this.waitForApi()
+      await startup.waitForApi(this.api!, API_READY_TIMEOUT_MS)
 
       try {
-        const info = await this.api!.getVersion()
+        const info = await startup.request(signal => this.api!.getVersion(signal))
         this._engineVersion = info.version
       } catch { /* non-critical */ }
 
-      if (profile.selectedProxy) {
+      startup.check()
+      const target = profile.selectedProxy
+      if (target) {
         try {
-          await this.api!.selectProxy(getSingboxSelectGroup(), profile.selectedProxy)
+          await startup.request(signal => this.api!.selectProxy(getSingboxSelectGroup(), target, signal))
         } catch { /* non-critical — proxy may not exist yet */ }
       }
 
+      startup.check()
       this.healthMonitor!.configure({
+        tunEnabled: profile.generatorSettings.tunEnabled,
         mixedPort: profile.generatorSettings.mixedPort,
         ...(this.initConfig!.tunHooks !== undefined ? { tunHooks: this.initConfig!.tunHooks } : {}),
       })
@@ -103,7 +142,9 @@ export class SingboxEngine implements VPNEngine {
       this.fsm.transition('running')
       this.events.emit('stateChanged', { state: 'running' })
     } catch (err) {
+      if (this.startup !== startup) throw err
       await this.processManager.kill('intentional').catch(() => undefined)
+      if (this.startup !== startup) throw err
       this.fsm.tryTransition('error', String(err))
       this.events.emit('stateChanged', { state: this.fsm.state })
       throw err
@@ -111,20 +152,38 @@ export class SingboxEngine implements VPNEngine {
   }
 
   async stop(reason: StopReason = 'intentional'): Promise<void> {
-    if (this.fsm.state === 'idle') return
+    this.shutdowns++
+    try {
+      this.cancelStartup('stop')
+      await this.stopProcess(reason)
+    } finally {
+      this.shutdowns--
+    }
+  }
+
+  private async stopProcess(reason: StopReason): Promise<void> {
+    if (this.fsm.state === 'idle' && this.processManager.getPid() === null) return
 
     this.healthMonitor?.stop()
     this.trafficMonitor?.stop()
 
     this.fsm.tryTransition('stopping', reason)
     this.processManager.setNextStopReason(reason)
-    await this.processManager.kill(reason)
+    try {
+      await this.processManager.kill(reason)
+    } catch (error) {
+      this.fsm.tryTransition('error', 'termination_unconfirmed')
+      this.events.emit('stateChanged', { state: this.fsm.state, reason: 'termination_unconfirmed' })
+      throw error
+    }
 
+    ++this.processGeneration
     this.fsm.tryTransition('idle')
     this.events.emit('stateChanged', { state: 'idle' })
   }
 
   async restart(reason: StopReason): Promise<void> {
+    const revision = this.cancellationRevision
     const profile = this.currentProfile
     if (!profile) throw new Error('No profile to restart with')
 
@@ -139,9 +198,10 @@ export class SingboxEngine implements VPNEngine {
       this.fsm.transition('idle', 'restart')
       this.events.emit('stateChanged', { state: 'idle' })
     } else if (state !== 'idle') {
-      await this.stop(reason)
+      await this.stopProcess(reason)
     }
 
+    if (revision !== this.cancellationRevision) throw new StartupCancelled()
     await this.start(profile)
   }
 
@@ -220,13 +280,20 @@ export class SingboxEngine implements VPNEngine {
   }
 
   async dispose(): Promise<void> {
-    this.healthMonitor?.stop()
-    this.trafficMonitor?.stop()
-    await this.processManager.kill('intentional').catch(() => undefined)
-    this.events.removeAll()
-    this.fsm.forceReset()
-    this._engineVersion = null
-    this.currentProfile = null
+    this.shutdowns++
+    try {
+      this.cancelStartup('stop')
+      this.healthMonitor?.stop()
+      this.trafficMonitor?.stop()
+      await this.stopProcess('intentional')
+      ++this.processGeneration
+      this.events.removeAll()
+      this.fsm.forceReset()
+      this._engineVersion = null
+      this.currentProfile = null
+    } finally {
+      this.shutdowns--
+    }
   }
 
   private configPath(): string {
@@ -250,15 +317,6 @@ export class SingboxEngine implements VPNEngine {
     await fs.writeFile(this.configPath(), json, 'utf-8')
 
     console.log(`[SingboxEngine] config written to: ${this.configPath()}`)
-  }
-
-  private async waitForApi(): Promise<void> {
-    const deadline = Date.now() + API_READY_TIMEOUT_MS
-    while (Date.now() < deadline) {
-      if (await this.api!.isAlive()) return
-      await sleep(API_POLL_INTERVAL_MS)
-    }
-    throw new Error('Sing-box clash_api did not become ready within timeout')
   }
 
   private onProcessExit(reason: StopReason, code: number | null): void {

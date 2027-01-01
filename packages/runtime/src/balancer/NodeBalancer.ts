@@ -5,7 +5,7 @@ export type { BalancerMode, NodeScore, BalancerState }
 
 // Abstraction for latency probing — decoupled from NodeProber's TCP-specific implementation
 export interface LatencyProber {
-  probe(proxyName: string, url: string, timeoutMs: number): Promise<number | null>
+  probe(proxyName: string, url: string, timeoutMs: number, signal?: AbortSignal): Promise<number | null>
 }
 
 const PROBE_URL = 'http://www.gstatic.com/generate_204'
@@ -18,6 +18,10 @@ interface ProbeHistory {
 }
 
 export class NodeBalancer {
+  private generation = 0
+  // Slots are shared across retired generations when a transport ignores abort.
+  private inFlight = 0
+  private round: AbortController | null = null
   private enabled = false
   private mode: BalancerMode = 'balanced'
   private history: Map<string, ProbeHistory> = new Map()
@@ -42,24 +46,30 @@ export class NodeBalancer {
     this._onSelect = fn
   }
 
-  start(proxyNames: string[]): void {
+  start(proxyNames: string[], periodic?: () => void): void {
     this.stop()
-    if (!this.enabled || proxyNames.length === 0) return
-    // Initialize history for all known proxies
-    for (const name of proxyNames) {
-      if (!this.history.has(name)) {
-        this.history.set(name, { latencies: [], lastAt: 0 })
-      }
-    }
+    if (!this.enabled || (!periodic && proxyNames.length === 0)) return
+    const generation = this.generation
     this.timer = setInterval(
-      () => void this.runProbeRound(proxyNames),
+      () => {
+        if (generation !== this.generation) return
+        if (periodic) periodic()
+        else void this.runProbeRound(proxyNames, generation)
+      },
       DEFAULT_PROBE_INTERVAL_MS,
     )
     // Immediate first probe
-    void this.runProbeRound(proxyNames)
+    if (proxyNames.length) void this.runProbeRound(proxyNames, generation)
   }
 
   stop(): void {
+    ++this.generation
+    const old = this.round
+    this.round = null
+    old?.abort()
+    this.history.clear()
+    this.currentBest = null
+    this.lastRebalanceAt = null
     if (this.timer !== null) {
       clearInterval(this.timer)
       this.timer = null
@@ -78,24 +88,53 @@ export class NodeBalancer {
   }
 
   async probeAll(proxyNames: string[]): Promise<void> {
-    await this.runProbeRound(proxyNames)
+    await this.runProbeRound(proxyNames, this.generation)
   }
 
-  private async runProbeRound(proxyNames: string[]): Promise<void> {
-    const results = await Promise.allSettled(
-      proxyNames.map(name =>
-        this.prober.probe(name, PROBE_URL, 5_000).then(latency => ({ name, latency }))
-      )
-    )
-
-    for (const r of results) {
-      if (r.status === 'fulfilled') {
-        const { name, latency } = r.value
-        const hist = this.history.get(name) ?? { latencies: [], lastAt: 0 }
-        hist.latencies = [...hist.latencies.slice(-(JITTER_WINDOW - 1)), latency]
-        hist.lastAt = Date.now()
-        this.history.set(name, hist)
+  private async runProbeRound(proxyNames: string[], generation: number): Promise<void> {
+    // A timer callback can already be queued when its interval is cleared.
+    if (generation !== this.generation || this.round || this.inFlight >= 8) return
+    const controller = new AbortController()
+    this.round = controller
+    const signal = controller.signal
+    const deadline = performance.now() + 15_000
+    const names = [...new Set(proxyNames)]
+    const results = new Map<string, number | null>()
+    let index = 0
+    const worker = async () => {
+      while (!signal.aborted && performance.now() < deadline && index < names.length && this.inFlight < 8) {
+        const name = names[index++]!
+        this.inFlight++
+        try {
+          const value = await this.prober.probe(name, PROBE_URL, 5_000, signal)
+          if (!signal.aborted) results.set(name, value)
+        } catch {
+          // A rejected probe is not a measurement.
+        } finally {
+          // Hold capacity until the actual operation settles, even after abort.
+          this.inFlight--
+        }
       }
+    }
+    const timer = setTimeout(() => controller.abort(), 15_000)
+    let cancel!: () => void
+    const cancelled = new Promise<void>(resolve => { cancel = resolve })
+    signal.addEventListener('abort', cancel, { once: true })
+    try {
+      await Promise.race([Promise.all(Array.from({ length: Math.min(names.length, 4) }, worker)), cancelled])
+    } finally {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', cancel)
+      if (this.round === controller) this.round = null
+    }
+    if (generation !== this.generation || signal.aborted || performance.now() >= deadline) return
+    for (const name of names) {
+      const latency = results.get(name)
+      if (latency === undefined) continue
+      const hist = this.history.get(name) ?? { latencies: [], lastAt: 0 }
+      hist.latencies = [...hist.latencies.slice(-(JITTER_WINDOW - 1)), latency]
+      hist.lastAt = Date.now()
+      this.history.set(name, hist)
     }
 
     if (this.enabled) {
@@ -136,9 +175,11 @@ export class NodeBalancer {
   private computeScores(): NodeScore[] {
     const out: NodeScore[] = []
     for (const [name, hist] of this.history.entries()) {
+      // The LATEST sample decides latency: filtering nulls first would let an
+      // old success outlive a fresh failure (stale-ping resurrection).
+      const lastSample = hist.latencies[hist.latencies.length - 1]
+      const latencyMs = typeof lastSample === 'number' ? lastSample : null
       const latencies = hist.latencies.filter((l): l is number => l !== null)
-      const lastLatency = latencies[latencies.length - 1]
-      const latencyMs: number | null = lastLatency !== undefined ? lastLatency : null
 
       // Jitter = stddev of latency samples
       const avg = latencies.length > 0

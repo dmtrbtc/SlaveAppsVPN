@@ -47,7 +47,6 @@ export interface ConnectionProfile {
    */
   utlsFingerprint?: string
   nodeFingerprints?: Record<string, string>
-  realityCompatibilityNode?: string | null
 }
 
 export interface TunHooks {
@@ -61,6 +60,8 @@ export interface VPNEngine {
 
   initialize(config: EngineInitConfig): Promise<void>
   start(profile: ConnectionProfile): Promise<void>
+  /** Interrupt pending startup before the serialized stop/replace reaches the engine. */
+  cancelStartup?(reason: 'stop' | 'replace'): void
   stop(reason?: StopReason): Promise<void>
   restart(reason: StopReason): Promise<void>
 

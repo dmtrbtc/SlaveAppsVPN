@@ -62,6 +62,41 @@ test('Windows TUN health requires an active adapter rather than only wintun.dll'
   assert.equal(load({ Mihomo: [] }), false)
   assert.equal(load({}), false)
 })
+
+test('Windows TUN hook matches only the configured engine adapter', async t => {
+  t.mock.method(console, 'log', () => {})
+  let interfaces = {}
+  const { createWindowsEngineConfig } = loadService('runtime/WindowsMihomoEngine.ts', {
+    fs: { existsSync: () => false },
+    os: { networkInterfaces: () => interfaces },
+    '../services/GeoUpdaterService': { getGeoUpdaterService: () => null },
+  })
+  const hook = kind => createWindowsEngineConfig('fixture', '', kind).tunHooks
+  const mihomo = hook('mihomo')
+  const singbox = hook('singbox')
+  for (const [name, expected, other] of [
+    ['Mihomo', mihomo, singbox], ['slave-tun', singbox, mihomo],
+  ]) {
+    interfaces = { [name.toUpperCase()]: [{ internal: false }] }
+    assert.equal(await expected.checkTunAvailability(), true, name)
+    assert.equal(await other.checkTunAvailability(), false, name)
+    interfaces = { [name]: [{ internal: true }] }
+    assert.equal(await expected.checkTunAvailability(), false)
+    interfaces = {}
+    assert.equal(await expected.checkTunAvailability(), false)
+  }
+  assert.equal(hook('xray'), undefined)
+})
+
+test('renderer distinguishes disabled TUN from missing adapter and API failure', () => {
+  const { deriveConnectionHealth } = loadService('../renderer/src/lib/health.ts', {})
+  const sample = { processAlive: true, apiResponding: true, connectivityOk: true,
+    dnsOk: true, trafficActive: false, tunAvailable: null, checkedAt: 1 }
+  assert.equal(deriveConnectionHealth(sample).state, 'healthy')
+  assert.equal(deriveConnectionHealth(sample).tunAvailable, null)
+  assert.equal(deriveConnectionHealth({ ...sample, tunAvailable: false }).state, 'tunnel_unstable')
+  assert.equal(deriveConnectionHealth({ ...sample, apiResponding: false }).state, 'provider_unreachable')
+})
 test('explicit disconnect cancels coordinator recovery from error', async t => {
   const f = await recoveryFixture(t)
   f.emitState('error')

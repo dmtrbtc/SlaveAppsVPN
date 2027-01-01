@@ -36,7 +36,8 @@ export interface HealthStatus {
   connectivityOk: boolean
   dnsOk: boolean
   trafficActive: boolean
-  tunAvailable: boolean
+  /** null when the profile explicitly disables TUN. */
+  tunAvailable: boolean | null
   checkedAt: number
 }
 

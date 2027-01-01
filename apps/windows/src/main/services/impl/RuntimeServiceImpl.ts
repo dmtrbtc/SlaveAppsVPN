@@ -31,7 +31,7 @@ import { normalizeSubscriptionContent, parseProxiesFromYaml } from '@slave-vpn/c
 import { buildEngineDnsProfile, resolveDohUrl } from '../DnsProfileService'
 import { getRoutingScenarioService } from '../RoutingScenarioService'
 import { getSubscriptionStore } from '../SubscriptionStore'
-import { getSubscriptionAggregator } from '../SubscriptionAggregatorService'
+import { getSubscriptionAggregator, type AggregatedSnapshot } from '../SubscriptionAggregatorService'
 import { enableSystemProxy, disableSystemProxy } from './sources/WindowsSystemProxy'
 import { classifyProxyFailure } from '@slave-vpn/core'
 import type { ProxyFailureCode } from '@slave-vpn/core'
@@ -137,7 +137,7 @@ function makeEvent(
 function classifyHealthDegradation(h: HealthStatus): RuntimeEventKind | null {
   if (!h.connectivityOk) return 'health.offline'
   if (!h.dnsOk) return 'health.dns_failure'
-  if (!h.tunAvailable) return 'health.tunnel_unstable'
+  if (h.tunAvailable === false) return 'health.tunnel_unstable'
   const score = computeHealthScore(h)
   return score < 80 ? 'health.degraded' : null
 }
@@ -166,7 +166,7 @@ function buildSuggestion(
 ): string | null {
   if (captivePortal) return 'Обнаружен captive portal — подключитесь к сети через браузер'
   if (!h.dnsOk) return 'DNS не работает — попробуйте сменить DNS-профиль'
-  if (!h.tunAvailable) return 'TUN-адаптер недоступен — перезапустите приложение от имени администратора'
+  if (h.tunAvailable === false) return 'TUN-адаптер недоступен — перезапустите приложение от имени администратора'
   if (quarantinedNodes > 0) return `${quarantinedNodes} узлов в карантине — попробуйте другой прокси`
   if (!h.connectivityOk) return 'Нет связи с сервером — проверьте настройки прокси или смените узел'
   return null
@@ -177,6 +177,7 @@ function buildSuggestion(
 export interface RuntimeServiceConfig {
   manager: RuntimeManager
   configSource?: ConfigSource
+  storedSource?: boolean
   getSettings: () => AppSettings
   apiPort?: number
   apiSecret?: string
@@ -229,13 +230,37 @@ export class RuntimeServiceImpl implements RuntimeService {
   private connectLock = false
   private disconnectLock = false
 
+  private storedSource = false
+  private sourceVersion = 0
+  private membershipRevision = 0
+
+  invalidateProfileMembership(): void {
+    this.membershipRevision++
+  }
+
+  private profileListener?: (hash: string | null) => void
+
+  watchProfile(listener: (hash: string | null) => void): () => void {
+    this.profileListener = listener
+    return () => { if (this.profileListener === listener) delete this.profileListener }
+  }
+
+  clearStoredSource(): void {
+    this.sourceVersion++
+    if (this.storedSource) this.configSource = undefined
+    this.storedSource = false
+  }
+
   setConfigSource(source: ConfigSource): void {
+    this.sourceVersion++
+    this.storedSource = true
     this.configSource = source
   }
 
   constructor(config: RuntimeServiceConfig) {
     this.manager = config.manager
     this.configSource = config.configSource
+    this.storedSource = config.storedSource === true
     this.getSettings = config.getSettings
     this.apiPort = config.apiPort ?? VPN.MIHOMO_API_PORT
     this.apiSecret = config.apiSecret ?? ''
@@ -248,6 +273,7 @@ export class RuntimeServiceImpl implements RuntimeService {
     this.manager.on('stateChanged', ({ state }) => {
       getLogger().info({ state, connectionDesired: this.manager.isConnectionDesired(),
         generation: this.connectionEpoch }, 'runtime.state.changed')
+      if (state !== 'running') this.profileListener?.(null)
       if (state === 'running') {
         this.connectedAt = Date.now()
         this.lastError = null
@@ -258,10 +284,6 @@ export class RuntimeServiceImpl implements RuntimeService {
         this.notifyOs('SLAVE VPN', 'Подключено')
         // Async: discover active proxy after engine is up
         this.refreshActiveProxy().catch(() => undefined)
-        // Record success for active proxy
-        if (this.activeProxy) {
-          getNodeHealthManager().recordSuccess(this.activeProxy)
-        }
       } else if (state === 'idle') {
         const wasConnected = this.connectedAt !== null
         this.connectedAt = null
@@ -366,11 +388,6 @@ export class RuntimeServiceImpl implements RuntimeService {
         this.lastClassifiedAt = now
         sendToRenderer(IpcChannel.EVENT_RUNTIME_EVENT,
           makeEvent(classified.kind, 'warning', classified.userMessage))
-
-        // Record failure against the active proxy for node health tracking
-        if (this.activeProxy) {
-          getNodeHealthManager().recordFailure(this.activeProxy, classified.kind)
-        }
       }
     })
   }
@@ -454,6 +471,7 @@ export class RuntimeServiceImpl implements RuntimeService {
     yaml: string
     proxyCount: number
     source: 'aggregator' | 'configSource'
+    snapshot?: AggregatedSnapshot
     snapshotRevision?: number
     snapshotHash?: string
   }> {
@@ -468,6 +486,7 @@ export class RuntimeServiceImpl implements RuntimeService {
           yaml: snapshot.yaml,
           proxyCount: snapshot.totalProxies,
           source: 'aggregator',
+          snapshot,
           snapshotRevision: snapshot.revision,
           snapshotHash: snapshot.hash,
         }
@@ -486,6 +505,16 @@ export class RuntimeServiceImpl implements RuntimeService {
     throw new Error('No subscription configured — add one in Подписки tab or complete onboarding')
   }
 
+  // A refresh may itself invalidate the previous membership. Admit only the
+  // returned cache object (even a same-hash replacement may follow a clear),
+  // then fence later changes across settings and manager awaits by generation.
+  private captureMembership(snapshot?: AggregatedSnapshot): number {
+    if (snapshot && getSubscriptionAggregator().getLastSnapshot() !== snapshot) {
+      throw new Error('Subscription snapshot superseded')
+    }
+    return this.membershipRevision
+  }
+
   private buildDesiredProfile(subscriptionYaml: string, settings: AppSettings): ConnectionProfile {
     const mode = settings.vpnMode
     const desiredSelectedProxy = settings.selectedProxy ?? undefined
@@ -502,7 +531,6 @@ export class RuntimeServiceImpl implements RuntimeService {
       ...(routingPolicy ? { routingPolicy } : {}),
       utlsFingerprint: settings.utlsFingerprint ?? 'randomized',
       ...(settings.nodeFingerprints ? { nodeFingerprints: settings.nodeFingerprints } : {}),
-      realityCompatibilityNode: settings.realityCompatibilityNode ?? null,
     }
   }
 
@@ -634,8 +662,12 @@ export class RuntimeServiceImpl implements RuntimeService {
 
   private async resolveAndApplyProfile(reason: ConfigUpdateReason, epoch: number): Promise<void> {
     const operationId = ++this.configOperationId
+    const priorMembership = this.membershipRevision
+    const sourceVersion = this.sourceVersion
     const resolved = await this.fetchSubscriptionYaml()
+    const membership = resolved.source === 'configSource' ? priorMembership : this.captureMembership(resolved.snapshot)
     const settings = await this.waitForSettings()
+    if (sourceVersion !== this.sourceVersion || membership !== this.membershipRevision) throw new Error('Subscription source changed')
     if (epoch !== this.connectionEpoch || this.manager.getState() !== 'running') return
     this.currentMode = settings.vpnMode
     if (resolved.proxyCount === 0) {
@@ -664,7 +696,13 @@ export class RuntimeServiceImpl implements RuntimeService {
       observedActiveProxy: this.activeProxy,
     }
     getLogger().info(common, 'config-update requested')
+    this.profileListener?.(null)
     const reloadType = await this.manager.updateProfile(next)
+    if (this.profileListener && membership === this.membershipRevision &&
+        sourceVersion === this.sourceVersion && epoch === this.connectionEpoch &&
+        this.manager.getState() === 'running' && this.manager.getCurrentProfile()?.subscriptionYaml === next.subscriptionYaml) {
+      this.profileListener(resolved.snapshotHash ?? null)
+    }
     // An older request may actually commit while a newer write waits for
     // engine admission. A rejected successor must restore that applied target.
     if (this.pendingSelection && this.ownsSelection(this.pendingSelection.revision) &&
@@ -742,7 +780,11 @@ export class RuntimeServiceImpl implements RuntimeService {
       await this.runPreflight()
       await this.waitForSettings()
 
-      const { yaml: subscriptionYaml, proxyCount, source, snapshotRevision, snapshotHash } = await this.fetchSubscriptionYaml(true)
+      const priorMembership = this.membershipRevision
+      const sourceVersion = this.sourceVersion
+      const resolved = await this.fetchSubscriptionYaml(true)
+      const membership = resolved.source === 'configSource' ? priorMembership : this.captureMembership(resolved.snapshot)
+      const { yaml: subscriptionYaml, proxyCount, source, snapshotRevision, snapshotHash } = resolved
       const settings = await this.waitForSettings()
       if (epoch !== this.connectionEpoch) return
       this.currentMode = settings.vpnMode
@@ -771,7 +813,14 @@ export class RuntimeServiceImpl implements RuntimeService {
         desiredSelectedProxy: settings.selectedProxy ?? null,
         observedActiveProxy: this.activeProxy,
       }, 'config-update requested')
+      if (sourceVersion !== this.sourceVersion || membership !== this.membershipRevision) throw new Error('Subscription source changed')
+      this.profileListener?.(null)
       await this.manager.connect(profile)
+      if (this.profileListener && membership === this.membershipRevision &&
+          sourceVersion === this.sourceVersion && epoch === this.connectionEpoch &&
+          this.manager.getState() === 'running' && this.manager.getCurrentProfile()?.subscriptionYaml === subscriptionYaml) {
+        this.profileListener(snapshotHash ?? null)
+      }
       await this.persistUnavailableSelectionFallback(available.unavailableSelection, selection, epoch)
       log.info({ operationId, reason: 'connect', decision: 'engine-start' }, 'config-update completed')
     } catch (error) {
@@ -799,6 +848,7 @@ export class RuntimeServiceImpl implements RuntimeService {
 
   async disconnect(): Promise<void> {
     this.cancelSelection()
+    this.profileListener?.(null)
     if (this.disconnectLock) return  // already disconnecting
     this.disconnectLock = true
     try {

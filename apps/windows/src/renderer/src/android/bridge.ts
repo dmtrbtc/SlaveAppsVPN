@@ -716,7 +716,6 @@ export function installAndroidBridge(): void {
         ...(currentSelectedProxy ? { selectedProxy: currentSelectedProxy } : {}),
         utlsFingerprint: currentUtlsFingerprint,
         ...(settings.nodeFingerprints ? { nodeFingerprints: settings.nodeFingerprints } : {}),
-        realityCompatibilityNode: settings.realityCompatibilityNode ?? null,
         embeddedFinalMask: capability?.status.embeddedFinalMask === true,
         dohProvider: settings.dohProvider ?? { id: 'cloudflare' },
         dnsPreset: settings.dnsPreset,

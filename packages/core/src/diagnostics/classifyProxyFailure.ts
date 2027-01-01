@@ -17,9 +17,25 @@ export interface ClassifiedProxyFailure {
   userMessage: string
 }
 
+// Match the entire announcement so a severity prefix or any failure detail
+// still goes through the normal diagnostic rules.
+const informationalLines = new Set([
+  'mldsa65-verify supported',
+  'mldsa65-verify initialized',
+  'mldsa65 verification succeeded',
+  'certificate verified successfully',
+  'tls certificate verification enabled',
+  'tls verify configured',
+  'aead handshake ok',
+  'aead decrypt successful',
+  'reality handshake successful',
+  'utls handshake completed',
+].flatMap(phrase => [phrase, `info ${phrase}`, `[info] ${phrase}`]))
+
 /** Privacy-safe classification of engine logs; never returns the raw line. */
 export function classifyProxyFailure(line: string): ClassifiedProxyFailure | null {
   const lower = line.toLowerCase()
+  if (informationalLines.has(lower.trim())) return null
 
   if (lower.includes('nfspkeys') ||
       (lower.includes('encryption') && (lower.includes('vless') || lower.includes('nfs'))) ||

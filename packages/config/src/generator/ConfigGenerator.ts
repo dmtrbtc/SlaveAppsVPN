@@ -1,5 +1,4 @@
 import yaml from 'js-yaml'
-import { applyRealityCompatibility } from './realityCompatibility'
 import { XRAY_FINALMASK_OUTBOUND } from '../subscription/xrayArrayParser'
 import { sanitizeInvalidMldsa65Verify, type Mldsa65SanitizedNode } from './sanitizeRealityMldsa65'
 import type { VPNMode } from '@slave-vpn/shared'
@@ -92,7 +91,6 @@ export interface ConfigGenerationContext {
   // explicitly, the value is forced onto every proxy.
   utlsFingerprint?: string
   nodeFingerprints?: Record<string, string>
-  realityCompatibilityNode?: string | null
   // Called when one or more REALITY nodes carried a damaged ML-DSA-65 verify
   // key (pqv) that the generator had to strip to keep the config loadable.
   // Platform runtimes use it to surface a user-facing warning.
@@ -175,14 +173,13 @@ export function generateMihomoConfig(ctx: ConfigGenerationContext): string {
     override: ctx.utlsFingerprint ? 'always' : 'when-missing-or-chrome',
     ...(ctx.nodeFingerprints ? { nodeFingerprints: ctx.nodeFingerprints } : {}),
   })
-  profile.proxies = applyRealityCompatibility(rotatedProxies, ctx.realityCompatibilityNode)
+  profile.proxies = rotatedProxies
 
   for (const proxy of profile.proxies) {
     delete proxy['slave-xray-vision']
     if (ctx.embeddedFinalMask &&
         proxy.type === 'vless' && proxy['reality-opts'] &&
-        (proxy.flow === 'xtls-rprx-vision' || (proxy.network === 'xhttp' && !proxy.flow)) &&
-        ctx.realityCompatibilityNode !== proxy.name) proxy['slave-xray-vision'] = true
+        (proxy.flow === 'xtls-rprx-vision' || (proxy.network === 'xhttp' && !proxy.flow))) proxy['slave-xray-vision'] = true
   }
 
   const proxyNames = profile.proxies.map((p) => p.name)

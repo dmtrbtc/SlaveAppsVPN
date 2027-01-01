@@ -1,8 +1,10 @@
 # Changelog
 
-All notable changes to SLAVE VPN are documented here.
+Техническая история изменений Slave VPN. Записи описывают соответствующие версии, включая исторические ограничения и результаты проверок. Пользовательская документация: [руководство](docs/USER_GUIDE.md).
 
 ## [Unreleased]
+
+- Local stabilization work (2027-01-01): connection ownership, recovery and restart checks; node latency, TUN diagnostics, startup deadlines, confirmed process termination and additional lifecycle test registration. Latest local source-only selected gate 408/408, four noEmit checks; real VPN/native devices, compiled release build and GitHub CI not verified. These changes are not a published stable release.
 
 ## [0.3.1-dev.5] — 2026-12-03
 
@@ -63,6 +65,136 @@ All notable changes to SLAVE VPN are documented here.
   covers shipped binaries).
 - `download-binaries.mjs` no longer silently overwrites a locally patched
   `mihomo.exe` with the stock upstream binary; `--force-stock-mihomo` opts in.
+
+## [0.3.0] — 2026-09-25
+
+Stable release consolidating the 0.2.41-dev line (dev.1–dev.21) and the
+pre-release stabilization phase.
+
+### Added
+
+- Node instability indicators: probe telemetry (health score, failure
+  streaks, quarantine) drives availability badges («Офлайн»/«Нестабильный»)
+  in Servers and warns in the connection target picker.
+- Privacy setting to disable external node-geoip lookups (ipwho.is).
+- Modern REALITY support: X25519/ML-KEM hybrid key share, ML-DSA-65 (pqv)
+  verification, ClientHello fragmentation, client version 26.9.9 — shared
+  mihomo v1.19.30 patch set on Windows and Android.
+- Subscription hot-reload failures surface in the diagnostics journal.
+
+### Changed
+
+- RU-domain DNS lookups in profiles with direct regional routes are encrypted (Yandex DoH #DIRECT)
+  instead of plaintext UDP; private/corporate names avoid the TUN system
+  resolver loop; node domains resolve via the DoH pool.
+- Dev builds always resolve updates from the Dev channel; update-banner
+  dismissal expires after 7 days.
+- Release artifacts build only after the full test suite passes; `mihomo -t`
+  runs on every PR; all engine binaries (mihomo/sing-box/wintun) are
+  SHA256-pinned.
+
+### Fixed
+
+- Windows updater never stranded dev builds on the default stable channel.
+- Node balancer functional again (real API secret, live node list from the
+  subscription aggregate; the latest probe decides latency).
+- Crash-loop autodetection actually gates the bootstrap into safe mode.
+- Android updater no longer offers APKs from Windows-only releases.
+- Stale latency values no longer reappear after failed probes (Servers,
+  target picker, balancer).
+- SoundCloud and its media CDN use explicit domain rules in the selective routing profile.
+- Onboarding buttons wrap on narrow windows; base Button truncates long
+  labels.
+- Diagnostics log viewer redacts every string field in the main process.
+
+### Known limitations
+
+- Windows installer is unsigned (SmartScreen warning on first install) —
+  publisher signing is not configured for this release.
+
+## [0.2.41-dev.21] — 2026-09-25
+
+### Fixed
+
+- soundcloud.com and the media CDN sndcdn.com now carry explicit proxy rules
+  in the selective base scenario, replacing the prior direct route.
+- Node balancer: a freshly failed probe no longer falls back to the node's
+  previous successful ping when scoring — the latest sample decides, so a
+  dead node loses priority immediately (mirrors the renderer latency fix).
+
+### Tests
+
+- +40 tests across balancer/probing (runtime 43 → 60), DNS compiler
+  (dns 6 → 14), safe-mode manager (+6), routing (+1) and URI parser.
+
+## [0.2.41-dev.20] — 2026-09-24
+
+### Added
+
+- Privacy setting «Определять страну узлов по IP» (default on): turning it off
+  stops sending subscription node IPs to the external ipwho.is geoip service;
+  the country falls back to name-based detection.
+
+### Changed
+
+- RU-domain DNS lookups in profiles with direct regional routes now use Yandex DoH carried
+  directly (`#DIRECT`) instead of plaintext UDP — encrypted end to end, still
+  RU-localised; plaintext remains only as the DoH bootstrap in
+  default-nameserver.
+- The diagnostics log viewer redacts every string field of each entry in the
+  main process (err/url included), matching the export paths.
+
+### Removed
+
+- The per-node REALITY compatibility toggle: the owner's field test against
+  the affected node showed no effect (consistent with the server-side root
+  cause established in the investigation).
+
+### Fixed
+
+- Onboarding «Проверить/Подключить» buttons wrap to a second row on narrow
+  windows instead of clipping.
+- Update-banner dismissal expires after 7 days instead of hiding a version
+  forever.
+
+### Tests
+
+- URI parser coverage added (ss plain/SIP002, vmess ws+tls/grpc/invalid,
+  trojan, safe wrappers, REALITY spx guard).
+
+## [0.2.41-dev.19] — 2026-09-24
+
+### Fixed
+
+- Dev builds now always resolve updates from the Dev channel: a prerelease
+  install left on the default "stable" channel could never see any update
+  (every newer release is itself a prerelease), stranding installs on old
+  dev builds. Settings explains this on dev installs.
+- The Android updater no longer offers an APK from Windows-only releases:
+  the derived download URL is verified before the banner appears instead of
+  failing with 404.
+- Node balancer probes authenticate with the real runtime API secret (all
+  probes previously failed with HTTP 401) and the balanced node list is
+  populated from the aggregated subscription snapshot on every enable.
+- Crash-loop autodetection (3 launches within 45s) now actually gates the
+  bootstrap into safe mode instead of only logging.
+- A failed subscription hot-reload now surfaces as a
+  `subscriptions.reload_failed` event in the diagnostics journal instead of
+  silently keeping the previous node list.
+- A failed latency probe no longer resurrects the node's previous successful
+  ping value; mihomo sentinel delays are normalized to unavailable.
+
+### Added
+
+- Optional per-node REALITY compatibility toggle (Servers page, manual node,
+  disconnected only): temporarily disables the ML-KEM hybrid key share,
+  ML-DSA-65 verification and ClientHello fragmentation for that node's
+  handshake. Diagnostic aid for misbehaving servers; easily reversible.
+
+### Security
+
+- Hardened OS invocations (reg/netstat/taskkill via argv arrays, engine
+  binary path boundary check). No behavior change.
 
 ## [0.2.41-dev.18] — 2026-09-20
 

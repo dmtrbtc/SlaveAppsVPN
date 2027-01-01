@@ -25,8 +25,10 @@ export function registerBalancerHandlers(): void {
   handleIpc(IpcChannel.VPN_SET_BALANCER_ENABLED, BalancerSetEnabledSchema, async (payload) => {
     try {
       const svc = getNodeBalancerService(apiPort, apiSecret)
-      await svc.setEnabled(payload.enabled)
-      await settings.patch({ balancerEnabled: payload.enabled })
+      const operation = await svc.setEnabled(payload.enabled, settings)
+      if (!operation.isCurrent()) {
+        return errResult('BALANCER_SUPERSEDED', 'Настройка балансировщика уже изменена или отменена.')
+      }
       return okResult(undefined)
     } catch (err) {
       return errResult('BALANCER_ERROR', err instanceof Error ? err.message : String(err))

@@ -61,22 +61,6 @@ test('Android respects explicit resolver choices for proxy hostnames', async () 
   }
 })
 
-test('Android passes explicit node compatibility to the shared compiler and restores pqv', async () => {
-  const input = { ...base, proxies: [{ ...proxy, securityType: 'reality', extra: {
-    ...proxy.extra, servername: 'cover.invalid', flow: 'xtls-rprx-vision',
-    'reality-opts': { 'public-key': 'synthetic', 'short-id': 'a19c',
-      'mldsa65-verify': 'A'.repeat(2603), 'support-x25519mlkem768': true,
-      'fragment-client-hello': true },
-  } }] }
-  const normal = await compileAndroidEngineConfig(input)
-  const compatible = await compileAndroidEngineConfig({ ...input, realityCompatibilityNode: 'node-a' })
-  assert.match(normal.config, new RegExp(`mldsa65-verify: ${'A'.repeat(2603)}`))
-  assert.doesNotMatch(compatible.config, /mldsa65-verify/)
-  assert.match(compatible.config, /support-x25519mlkem768: false/)
-  assert.match(compatible.config, /public-key: synthetic/)
-  assert.equal((await compileAndroidEngineConfig({ ...input, realityCompatibilityNode: null })).config, normal.config)
-})
-
 test('Android strips a damaged pqv, keeps the node connectable and reports a warning', async () => {
   const damaged = { ...base, proxies: [{ ...proxy, name: 'orel', securityType: 'reality', extra: {
     ...proxy.extra, servername: 'cover.invalid', flow: 'xtls-rprx-vision',
@@ -290,17 +274,17 @@ test('typed Android provider owns platform-source collection before compilation'
   assert.ok(result.warnings.includes('cached subscription used'))
 })
 
-test('embedded Android engine owns Vision dispatch and preserves per-node compatibility mode', async () => {
+test('embedded Android engine owns Vision dispatch only when enabled', async () => {
   const vision = { ...proxy, securityType: 'reality', extra: { ...proxy.extra,
     flow: 'xtls-rprx-vision', servername: 'example.invalid',
     'reality-opts': { 'public-key': 'synthetic', 'short-id': 'abcd' },
     'slave-xray-vision': true,
   } }
-  for (const [embeddedFinalMask, realityCompatibilityNode, expected] of [
-    [true, null, true], [false, null, undefined], [true, 'node-a', undefined],
+  for (const [embeddedFinalMask, expected] of [
+    [true, true], [false, undefined],
   ] as const) {
     const { config } = await compileAndroidEngineConfig({
-      ...base, proxies: [vision], embeddedFinalMask, realityCompatibilityNode,
+      ...base, proxies: [vision], embeddedFinalMask,
     })
     assert.equal(yaml.load(config).proxies[0]['slave-xray-vision'], expected)
   }

@@ -284,3 +284,235 @@ test('rollback disk write failure reports error and stops the engine', async t =
   assert.equal(f.engine.getState(), 'error')
   assert.equal(f.completed.length, 0)
 })
+
+async function startupFixture(t, Engine) {
+  const { RuntimeManager } = require('../dist/RuntimeManager')
+  const engine = new Engine()
+  const manager = new RuntimeManager(() => engine)
+  let now = 0
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.mock.method(performance, 'now', () => now)
+  const exits = []
+  const states = []
+  let kills = 0
+  const probe = Promise.withResolvers()
+  await manager.initialize(engine.engineType, { workingDir: 'fixture', binaryPath: 'fixture', apiPort: 1, apiSecret: '' })
+  engine.on('stateChanged', ({ state }) => states.push(state))
+  engine.writeConfig = async () => {}
+  engine.startFinalMaskSidecars = async () => {}
+  engine.processManager.spawn = async exit => { exits.push(exit) }
+  engine.processManager.kill = async () => { kills++ }
+  engine.healthMonitor = { configure() {}, start() {}, stop() {} }
+  engine.trafficMonitor = { start() {}, stop() {} }
+  engine.api.isAlive = () => probe.promise
+  engine.api.getVersion = async () => ({ version: 'fixture' })
+  engine.api.selectProxy = async () => {}
+  const flush = () => new Promise(setImmediate)
+  const advance = async ms => {
+    now += ms
+    t.mock.timers.tick(ms)
+    await flush()
+  }
+  return { manager, engine, probe, exits, states, kills: () => kills, advance, flush,
+    elapse(ms) { now += ms } }
+}
+
+for (const [kind, Engine, budget] of [
+  ['mihomo', MihomoEngine, 15000],
+  ['singbox', require('../dist/engine/SingboxEngine').SingboxEngine, 20000],
+]) {
+  for (const phase of ['isAlive', 'getVersion', 'selectProxy']) {
+    test('startup ' + kind + ' bounds hanging ' + phase + ' and isolates a fresh connect', async t => {
+      const f = await startupFixture(t, Engine)
+      f.engine.api.isAlive = async () => true
+      const original = f.engine.api[phase]
+      f.engine.api[phase] = () => f.probe.promise
+      let failure
+      const pending = f.manager.connect(profile()).catch(error => { failure = error })
+      await f.flush()
+      await f.advance(budget - 1)
+      assert.equal(failure, undefined)
+      await f.advance(1)
+      assert.match(failure?.message ?? 'pending', /within timeout/)
+      await pending
+      assert.equal(f.kills(), 1)
+      assert.equal(f.manager.getState(), 'error')
+      assert.equal(f.manager.getCurrentProfile(), null)
+      f.engine.api[phase] = original
+      await f.manager.connect(profile())
+      f.probe.resolve(true)
+      f.exits[0]('crashed', 1)
+      await f.advance(30000)
+      assert.equal(f.manager.getState(), 'running')
+      assert.equal(f.kills(), 1)
+      assert.equal(f.exits.length, 2)
+      assert.equal(f.states.filter(s => s === 'running').length, 1)
+    })
+  }
+
+  test('startup ' + kind + ' rejects late success before delayed timer dispatch', async t => {
+    const f = await startupFixture(t, Engine)
+    const pending = f.manager.connect(profile())
+    await f.flush()
+    f.elapse(budget + 1)
+    f.probe.resolve(true)
+    await assert.rejects(pending, /within timeout/)
+    assert.equal(f.states.includes('running'), false)
+  })
+
+  test('startup ' + kind + ' retries unavailable API and accepts timely success', async t => {
+    const f = await startupFixture(t, Engine)
+    let calls = 0
+    f.engine.api.isAlive = async () => ++calls > 1
+    const pending = f.manager.connect(profile())
+    await f.flush()
+    await f.advance(500)
+    await pending
+    assert.equal(calls, 2)
+    assert.equal(f.manager.getState(), 'running')
+    await f.advance(budget)
+    assert.equal(f.kills(), 0)
+  })
+
+  for (const action of ['crash', 'stop', 'disconnect', 'dispose']) {
+    test('startup ' + kind + ' cancels on ' + action + ' before late API response', async t => {
+      const f = await startupFixture(t, Engine)
+      let rejected = false
+      const pending = f.manager.connect(profile()).catch(() => { rejected = true })
+      await f.flush()
+      const ending = action === 'crash' ? f.exits[0]('crashed', 1)
+        : action === 'stop' ? f.engine.stop() : f.manager[action]()
+      await f.flush()
+      assert.equal(rejected, true)
+      await Promise.all([pending, ending])
+      f.probe.resolve(true)
+      await f.advance(30000)
+      assert.equal(f.states.includes('running'), false)
+      assert.equal(f.manager.getState(), action === 'crash' ? 'error' : 'idle')
+      assert.equal(f.exits.length, 1)
+      assert.equal(f.kills(), 1)
+    })
+  }
+}
+
+for (const [kind, Engine] of [
+  ['mihomo', MihomoEngine],
+  ['singbox', require('../dist/engine/SingboxEngine').SingboxEngine],
+]) {
+  test('startup ' + kind + ' superseded request cannot stop the replacement', async t => {
+    const f = await startupFixture(t, Engine)
+    let signal
+    f.engine.api.isAlive = async s => {
+      if (signal) return true
+      signal = s
+      return f.probe.promise
+    }
+    const first = assert.rejects(f.manager.connect(profile()), /cancelled/)
+    await f.flush()
+    const next = f.manager.connect({ ...profile(), selectedProxy: 'B' })
+    await f.flush()
+    assert.equal(signal?.aborted, true)
+    await Promise.all([first, next])
+    f.probe.reject(new Error('late rejection'))
+    await f.advance(30000)
+    assert.equal(f.manager.getCurrentProfile().selectedProxy, 'B')
+    assert.deepEqual(f.states.filter(s => s === 'running'), ['running'])
+    assert.equal(f.kills(), 1)
+    assert.equal(f.exits.length, 2)
+  })
+
+  test('startup ' + kind + ' disconnect during config restart prevents rollback launch', async t => {
+    const f = await startupFixture(t, Engine)
+    f.engine.api.isAlive = async () => true
+    await f.manager.connect(profile())
+    f.engine.api.isAlive = () => f.probe.promise
+    const changed = profile()
+    changed.generatorSettings.tunEnabled = false
+    const pending = assert.rejects(f.manager.updateProfile(changed), /cancelled/)
+    await f.flush()
+    const ending = f.manager.disconnect()
+    await f.flush()
+    assert.equal(f.manager.getState(), 'idle')
+    await Promise.all([pending, ending])
+    f.probe.resolve(true)
+    await f.advance(30000)
+    assert.equal(f.manager.getCurrentProfile(), null)
+    assert.equal(f.exits.length, 2)
+    assert.equal(f.kills(), 2)
+    assert.deepEqual(f.states.filter(s => s === 'running'), ['running'])
+  })
+}
+
+for (const Engine of [MihomoEngine, require('../dist/engine/SingboxEngine').SingboxEngine]) {
+  test('startup ' + Engine.name + ' disconnect during pre-restart stop prevents the next spawn', async t => {
+    const f = await startupFixture(t, Engine)
+    f.engine.api.isAlive = async () => true
+    await f.manager.connect(profile())
+    const gate = Promise.withResolvers()
+    f.engine.processManager.kill = () => gate.promise
+    const next = profile()
+    next.generatorSettings.tunEnabled = false
+    const updating = f.manager.updateProfile(next).catch(error => error.message)
+    await f.flush()
+    const ending = f.manager.disconnect()
+    gate.resolve()
+    await ending
+    assert.equal(f.exits.length, 1)
+    assert.equal(await updating, 'Engine startup cancelled')
+    assert.equal(f.manager.getState(), 'idle')
+  })
+}
+
+for (const action of ['stop', 'dispose', 'both', 'partial', 'unconfirmed']) {
+  test('FinalMask shutdown joins pending acquisition: ' + action, async t => {
+    const f = await startupFixture(t, MihomoEngine)
+    const e = f.engine
+    const entered = Promise.withResolvers()
+    const release = Promise.withResolvers()
+    const stopped = []
+    const child = name => ({ async stop() {
+      stopped.push(name)
+      if (action === 'unconfirmed' && stopped.length === 1) throw new Error('termination unconfirmed')
+    } })
+    e.startFinalMaskSidecars = async () => {
+      if (action === 'partial') e.finalMaskSidecars.push(child('first'))
+      entered.resolve()
+      await release.promise
+      e.finalMaskSidecars.push(child('late'))
+      e.finalMaskProxies.set('late', {})
+      if (action === 'partial') throw new Error('partial spawn')
+    }
+    const start = assert.rejects(f.manager.connect(profile()), /cancelled|partial spawn/)
+    await entered.promise
+    let returned = false
+    const shutdown = (action === 'both' ? Promise.all([e.stop(), e.dispose()]) :
+      action === 'dispose' ? e.dispose() : e.stop()).finally(() => { returned = true })
+    const checked = action === 'unconfirmed' ? assert.rejects(shutdown, /termination unconfirmed/) : shutdown
+    await f.flush()
+    const premature = returned
+    release.resolve()
+    await Promise.all([start, checked])
+    assert.equal(premature, false)
+    assert.equal(f.exits.length, 0)
+    assert.equal(f.states.includes('running'), false)
+    assert.deepEqual(stopped, action === 'partial' ? ['first', 'late'] : ['late'])
+    if (action === 'unconfirmed') {
+      assert.equal(e.getState(), 'error')
+      assert.equal(e.finalMaskSidecars.length, 1)
+      await e.stop()
+      assert.deepEqual(stopped, ['late', 'late'])
+    }
+    assert.equal(e.getState(), 'idle')
+    assert.equal(e.finalMaskSidecars.length, 0)
+    assert.equal(e.finalMaskProxies.size, 0)
+    if (action !== 'stop') return
+    e.startFinalMaskSidecars = async () => { e.finalMaskSidecars.push(child('next')) }
+    f.probe.resolve(true)
+    await f.manager.connect(profile())
+    await f.flush()
+    assert.equal(e.getState(), 'running')
+    assert.deepEqual(stopped, ['late'])
+    await f.manager.disconnect()
+    assert.deepEqual(stopped, ['late', 'next'])
+  })
+}
