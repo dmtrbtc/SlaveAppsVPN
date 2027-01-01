@@ -34,7 +34,7 @@ const nodes = ['Node-C', 'Node-A', 'Node-B'].map(name => ({
   name, id: name, countryName: 'Fixture', countryCode: 'XX', availability: 'online', proxyType: 'vless',
 }))
 
-function fixture(mobile = false, initial = 'manual', state = 'connected', timers = {}) {
+function fixture(mobile = false, initial = 'manual', state = 'connected', timers = {}, measure = name => name === 'Node-B' ? 5 : 250) {
   const calls = [], events = [], notices = []
   const bus = new EventEmitter()
   const window = {}
@@ -45,7 +45,7 @@ function fixture(mobile = false, initial = 'manual', state = 'connected', timers
   const probe = Promise.withResolvers()
   class ControlledBalancer extends NodeBalancer {
     constructor(_prober, engine) {
-      super({ probe: async name => { await probe.promise; return name === 'Node-B' ? 5 : 250 } }, engine)
+      super({ probe: async name => { await probe.promise; return measure(name) } }, engine)
     }
   }
   const { NodeBalancerService } = load('main/services/NodeBalancerService.ts', {
@@ -959,3 +959,63 @@ test('toggle ownership: current persistence rejection reaches IPC and tray', asy
   assert.deepEqual(f.paints, [])
   await f.finish()
 })
+
+for (const mode of ['manual', 'auto']) {
+  test(mode + ': periodic round withdraws failed advice without changing the connection', async t => {
+    let sample = name => name === 'Node-B' ? 5 : 250
+    const f = fixture(false, mode, 'connected', {}, name => sample(name))
+    t.after(() => f.service.stop())
+    const target = mode === 'manual' ? 'Node-A' : 'SLAVE-AUTO'
+    const state = () => f.getState().balancerState
+    const published = () => f.events.filter(([c]) => c === C.EVENT_BALANCER_STATE)
+      .map(([, value]) => value.currentBest)
+    const round = async () => {
+      await f.service.measure()
+      await tick()
+    }
+    await f.service.setEnabled(true)
+    await f.finish()
+    checkRows(f)
+    f.events.length = 0
+
+    const before = state().nodes
+    sample = () => { throw Error('no measurement') }
+    await round()
+    assert.deepEqual(f.service.getState().nodes, before)
+    assert.deepEqual(published(), [])
+
+    sample = () => null
+    await round()
+    assert.deepEqual({
+      best: f.service.getState().currentBest,
+      published: published(),
+      store: state().currentBest,
+      empty: f.view().html.includes('Нет рекомендации'),
+    }, { best: null, published: [null], store: null, empty: true })
+    assert.deepEqual(state().nodes.map(n => n.latencyMs), [null, null])
+    assert.match(f.view().row('Node-A'), /активен/i)
+    await round()
+    assert.deepEqual(published(), [null])
+
+    sample = name => name === 'Node-B' ? 5 : null
+    await round()
+    assert.deepEqual(published(), [null, 'Node-B'])
+    checkRows(f)
+    const late = Promise.withResolvers()
+    sample = () => late.promise
+    const pending = round()
+    await tick()
+    sample = name => name === 'Node-B' ? 5 : null
+    f.service.configure(['Node-A', 'Node-B'])
+    await tick()
+    checkRows(f)
+    const priorEvents = published()
+    late.resolve(null)
+    await pending
+    assert.deepEqual(published(), priorEvents)
+    checkRows(f)
+    assert.deepEqual([f.getState().selectedProxy, f.getState().activeProxy], [target, 'Node-A'])
+    assert.deepEqual(f.events.filter(([c]) => c === C.EVENT_PROXY_CHANGED), [])
+    assert.deepEqual(f.calls, [])
+  })
+}

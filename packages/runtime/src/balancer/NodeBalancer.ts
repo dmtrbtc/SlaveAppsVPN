@@ -29,6 +29,7 @@ export class NodeBalancer {
   private currentBest: string | null = null
   private lastRebalanceAt: number | null = null
   private _onSelect: ((name: string) => void) | null = null
+  private _onClear: (() => void) | null = null
 
   constructor(
     private readonly prober: LatencyProber,
@@ -42,8 +43,9 @@ export class NodeBalancer {
     if (opts.mode !== undefined) this.mode = opts.mode
   }
 
-  onSelect(fn: (name: string) => void): void {
+  onSelect(fn: (name: string) => void, onClear?: () => void): void {
     this._onSelect = fn
+    this._onClear = onClear ?? null
   }
 
   start(proxyNames: string[], periodic?: () => void): void {
@@ -149,7 +151,15 @@ export class NodeBalancer {
     const available = scores.filter((s): s is NodeScore & { latencyMs: number } =>
       !s.quarantined && s.latencyMs !== null
     )
-    if (available.length === 0) return
+    if (available.length === 0) {
+      // Withdraw advice once. A missing measurement leaves the previous sample intact.
+      if (this.currentBest !== null) {
+        this.currentBest = null
+        this.lastRebalanceAt = Date.now()
+        this._onClear?.()
+      }
+      return
+    }
 
     let best: NodeScore
     switch (this.mode) {

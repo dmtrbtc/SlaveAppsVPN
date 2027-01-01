@@ -242,7 +242,7 @@ export class NodeBalancerService {
       // Ranking does not change the runtime selector.
       getLogger().info('Balancer recommendation updated')
       this.emitState()
-    })
+    }, () => this.emitState())
   }
 
   private emitState(): void {
