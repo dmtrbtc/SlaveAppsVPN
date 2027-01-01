@@ -43,23 +43,23 @@ importers:
   apps/android:
     dependencies:
       '@capacitor/android':
-        specifier: ^7.0.0
-        version: 7.6.5(@capacitor/core@7.6.5)
+        specifier: 7.6.9
+        version: 7.6.9(@capacitor/core@7.6.9)
       '@capacitor/app':
         specifier: ^7.0.0
-        version: 7.1.2(@capacitor/core@7.6.5)
+        version: 7.1.2(@capacitor/core@7.6.9)
       '@capacitor/core':
-        specifier: ^7.0.0
-        version: 7.6.5
+        specifier: 7.6.9
+        version: 7.6.9
       '@capacitor/filesystem':
         specifier: ^7.0.0
-        version: 7.1.8(@capacitor/core@7.6.5)
+        version: 7.1.8(@capacitor/core@7.6.9)
       '@capacitor/preferences':
         specifier: ^7.0.0
-        version: 7.0.4(@capacitor/core@7.6.5)
+        version: 7.0.4(@capacitor/core@7.6.9)
       '@capacitor/status-bar':
         specifier: ^7.0.0
-        version: 7.0.6(@capacitor/core@7.6.5)
+        version: 7.0.6(@capacitor/core@7.6.9)
       '@slave-vpn/api':
         specifier: workspace:*
         version: link:../../packages/api
@@ -86,8 +86,8 @@ importers:
         version: link:../../packages/state-sync
     devDependencies:
       '@capacitor/cli':
-        specifier: ^7.0.0
-        version: 7.6.5
+        specifier: 7.6.9
+        version: 7.6.9
       '@slave-vpn/tsconfig':
         specifier: workspace:*
         version: link:../../tooling/tsconfig
@@ -104,11 +104,11 @@ importers:
   apps/windows:
     dependencies:
       '@capacitor/core':
-        specifier: ^7.0.0
-        version: 7.6.5
+        specifier: 7.6.9
+        version: 7.6.9
       '@capacitor/preferences':
         specifier: ^7.0.0
-        version: 7.0.4(@capacitor/core@7.6.5)
+        version: 7.0.4(@capacitor/core@7.6.9)
       '@radix-ui/react-dialog':
         specifier: ^1.1.6
         version: 1.1.15(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.2.6(react@19.2.6))(react@19.2.6)
@@ -628,8 +628,8 @@ packages:
     resolution: {integrity: sha512-Vj1jF3cPfxg7OAfoI7QnVKLoILlm2JF9pnVHrX8qx7AHMiYWT+NDAA7jChlNgRS4WTLc/fD1lXLmPixluj+3Gg==}
     engines: {node: '>=6.9.0'}
 
-  '@capacitor/android@7.6.5':
-    resolution: {integrity: sha512-FCNSo5bWkqCIuNt2OgG6IUsJJaYlghzbzlFf4IiHkFtir18FCyqHVGHszvtXB+npT7HQ9JQOZ4MQRDsgczKEGQ==}
+  '@capacitor/android@7.6.9':
+    resolution: {integrity: sha512-jvfU42aOuj92/KJqRscfDm+5612WzJainFL09xjJgD9oI3OMXN4PBfccn8Ig9i8x7bkVqZv/XNwFshiIRqmggg==}
     peerDependencies:
       '@capacitor/core': ^7.6.0
 
@@ -638,13 +638,13 @@ packages:
     peerDependencies:
       '@capacitor/core': '>=7.0.0'
 
-  '@capacitor/cli@7.6.5':
-    resolution: {integrity: sha512-nlhNoWZIL7YcV1JgNP8+p7WAVIG+zwsY20ZQJ0zd+2lLeCx9MijfELLhLzMCq33c2pILwOvLww8HUqZ5uYCvHg==}
+  '@capacitor/cli@7.6.9':
+    resolution: {integrity: sha512-QBDEf38yBAFTJehbi5FvAmhDWV1I/e7Zr3Z6XX0Bj+9T+/OY5EkGbw5/1e+3oIyyeepq3WtdSkLWHs3VNH2gCA==}
     engines: {node: '>=20.0.0'}
     hasBin: true
 
-  '@capacitor/core@7.6.5':
-    resolution: {integrity: sha512-JWyxD9LaK1oY588B/khJIG3Ec4NHI/Ki4v1b4XzqPNt2a27au0F2AhLTwYexV4Bp3Ruxf+8oYqxFAC8/7sGBWA==}
+  '@capacitor/core@7.6.9':
+    resolution: {integrity: sha512-4DOh/xySC9S5ryhUIqpOppasIyi2WiTdF0JuZ/2DEs+vf5eunRzHDdNYBp1snA3faHciTw/3SVGXfR+WkYxsMA==}
 
   '@capacitor/filesystem@7.1.8':
     resolution: {integrity: sha512-Qpw/2SE4/CzqAUvGgSM9hw/uXQ5qoOaF4wxbToXwpAaKPS+tzletS1h5ti3jjLmGcqizTs2sEXMtcsARW/Ceew==}
@@ -668,11 +668,6 @@ packages:
     resolution: {integrity: sha512-M0Mol3odspvtCuheyujLNAW7bXq7KFNYVMRtpjFa4ZfES4MuklXBC7Nli/omvc+PRKlrklgAGx3l4VakjNo8jg==}
     peerDependencies:
       '@types/node': '*'
-
-  '@electron-toolkit/utils@3.0.0':
-    resolution: {integrity: sha512-GaXHDhiT7KCvMJjXdp/QqpYinq69T/Pdl49Z1XLf8mKGf63dnsODMWyrmIjEQ0z/vG7dO8qF3fvmI6Eb2lUNZA==}
-    peerDependencies:
-      electron: '>=13.0.0'
 
   '@electron/asar@3.4.1':
     resolution: {integrity: sha512-i4/rNPRS84t0vSRa2HorerGRXWyF4vThfHesw0dmcWHp+cspK743UanA0suA5Q5y8kzY2y6YKrvbIUn69BCAiA==}
@@ -2381,6 +2376,7 @@ packages:
   glob@13.0.6:
     resolution: {integrity: sha512-Wjlyrolmm8uDpm/ogGyXZXb1Z+Ca2B8NbJwqBVg0axK9GbBeoS7yGV6vjXnYdGm6X53iehEuxxbyiKp8QmN4Vw==}
     engines: {node: 18 || 20 || >=22}
+    deprecated: Old versions of glob are not supported, and contain widely publicized security vulnerabilities, which have been fixed in the current version. Please update. Support for old versions may be purchased (at exorbitant rates) by contacting i@izs.me
 
   glob@7.2.3:
     resolution: {integrity: sha512-nFR0zLpU2YCaRxwoCJvL6UvCH2JFyFVIvwTLsIf21AuHlMskA1hhTdk+LlYJtOlYt9v6dvszD2BGRqBL+iQK9Q==}
@@ -3678,15 +3674,15 @@ snapshots:
       '@babel/helper-string-parser': 7.29.7
       '@babel/helper-validator-identifier': 7.29.7
 
-  '@capacitor/android@7.6.5(@capacitor/core@7.6.5)':
+  '@capacitor/android@7.6.9(@capacitor/core@7.6.9)':
     dependencies:
-      '@capacitor/core': 7.6.5
+      '@capacitor/core': 7.6.9
 
-  '@capacitor/app@7.1.2(@capacitor/core@7.6.5)':
+  '@capacitor/app@7.1.2(@capacitor/core@7.6.9)':
     dependencies:
-      '@capacitor/core': 7.6.5
+      '@capacitor/core': 7.6.9
 
-  '@capacitor/cli@7.6.5':
+  '@capacitor/cli@7.6.9':
     dependencies:
       '@ionic/cli-framework-output': 2.2.8
       '@ionic/utils-subprocess': 3.0.1
@@ -3708,32 +3704,28 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  '@capacitor/core@7.6.5':
+  '@capacitor/core@7.6.9':
     dependencies:
       tslib: 2.8.1
 
-  '@capacitor/filesystem@7.1.8(@capacitor/core@7.6.5)':
+  '@capacitor/filesystem@7.1.8(@capacitor/core@7.6.9)':
     dependencies:
-      '@capacitor/core': 7.6.5
+      '@capacitor/core': 7.6.9
       '@capacitor/synapse': 1.0.4
 
-  '@capacitor/preferences@7.0.4(@capacitor/core@7.6.5)':
+  '@capacitor/preferences@7.0.4(@capacitor/core@7.6.9)':
     dependencies:
-      '@capacitor/core': 7.6.5
+      '@capacitor/core': 7.6.9
 
-  '@capacitor/status-bar@7.0.6(@capacitor/core@7.6.5)':
+  '@capacitor/status-bar@7.0.6(@capacitor/core@7.6.9)':
     dependencies:
-      '@capacitor/core': 7.6.5
+      '@capacitor/core': 7.6.9
 
   '@capacitor/synapse@1.0.4': {}
 
   '@electron-toolkit/tsconfig@1.0.1(@types/node@22.19.19)':
     dependencies:
       '@types/node': 22.19.19
-
-  '@electron-toolkit/utils@3.0.0(electron@39.8.10)':
-    dependencies:
-      electron: 39.8.10
 
   '@electron/asar@3.4.1':
     dependencies:

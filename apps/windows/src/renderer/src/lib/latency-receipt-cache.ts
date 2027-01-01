@@ -78,7 +78,7 @@ function opaqueId(value: unknown): value is string {
 }
 function displayName(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= 256 &&
-    value.trim() === value && !/[\u0000-\u001f\u007f]/.test(value)
+    value.trim() === value && !/[^\x20-\x7e\x80-\uffff]/.test(value)
 }
 function captureContext(input: unknown): LatencyProbeContext | null {
   const v = dataRecord(input, contextKeys)

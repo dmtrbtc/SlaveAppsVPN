@@ -133,7 +133,7 @@ const MAX_NODES = 4096
 const MAX_EDGES = 32768
 function nameValid(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= 256 &&
-    value.trim() === value && !/[\x00-\x1f\x7f-\x9f]/.test(value)
+    value.trim() === value && !/\p{Cc}/u.test(value)
 }
 
 /** Copy bounded primitive data by index, once. Never call input array

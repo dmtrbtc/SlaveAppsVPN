@@ -33,7 +33,7 @@
     "@slave-vpn/runtime": "workspace:*",
     "@slave-vpn/shared": "workspace:*",
     "@slave-vpn/state-sync": "workspace:*",
-    "@capacitor/core": "^7.0.0",
+    "@capacitor/core": "7.6.9",
     "@capacitor/preferences": "^7.0.0",
     "electron-updater": "^6.8.9",
     "pino": "^9.6.0",

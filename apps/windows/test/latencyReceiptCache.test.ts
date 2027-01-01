@@ -160,7 +160,8 @@ test('different owner cache incarnations prevent old round 1 replay into new rou
  assert.deepEqual(b.read(first,original,220),unknown)
  assert.notEqual(old.cacheIncarnation,current.cacheIncarnation)
  assert.match(current.cacheIncarnation,/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
- const {cacheIncarnation: ignored,...legacy}=receipt(current)
+ const {cacheIncarnation,...legacy}=receipt(current)
+ assert.equal(cacheIncarnation,current.cacheIncarnation)
  assert.equal(b.accept(Object.freeze(legacy),original,230),false)
  assert.equal(b.accept(receipt(current),original,240),true)
  assert.equal(b.read(first,original,250).status,'MEASURED')
@@ -192,7 +193,8 @@ test('fully correlated malformed duplicate is sticky NOT_TESTED; foreign malform
 test('correlated missing result field invalidates only its bound target; malformed first result cannot become later positive',()=>{
  const cache=createLatencyReceiptCache();const second=target({nodeId:'node-2',sourceId:'source-2',proxyName:'Another'});const req=cache.begin(original,targets(first,second),100,5000)!
  assert.equal(cache.accept(receipt(req,{target:second}),original,110),true)
- const {latencyMs: ignored,...missing}=receipt(req)
+ const {latencyMs,...missing}=receipt(req)
+ assert.equal(latencyMs,42)
  assert.equal(cache.accept(Object.freeze(missing),original,120),false)
  assert.equal(cache.accept(receipt(req),original,130),false)
  assert.deepEqual(cache.read(first,original,140),unknown)

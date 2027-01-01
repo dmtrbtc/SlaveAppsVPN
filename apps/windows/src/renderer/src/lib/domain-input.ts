@@ -2,8 +2,8 @@
 // fetch, or probe a domain and deliberately does not infer a registrable domain.
 const MAX_INPUT_LENGTH = 8192
 const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
-const AUTHORITY_FORBIDDEN = /[\s\p{C}%@\[\]\\]/u
-const INPUT_FORBIDDEN = /[\u0000-\u001f\u007f\\]/u
+const AUTHORITY_FORBIDDEN = /[\s\p{C}%@[\]\\]/u
+const INPUT_FORBIDDEN = /[^\x20-\x7e\x80-\u{10ffff}]|\\/u
 
 function cleaned(input: string): string | null {
   if (typeof input !== 'string' || input.length > MAX_INPUT_LENGTH) return null

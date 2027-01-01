@@ -40,7 +40,7 @@ export interface MihomoRoutePredictionInput {
 
 const LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
 const PROCESS = /^[a-zA-Z0-9._ -]+$/
-const RAW_CONTROL = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/
+const RAW_CONTROL = /[\p{Cc}\u2028\u2029]/u
 
 // Validate rather than normalize: reject URLs, userinfo, addresses, noncanonical
 // IDNs, case changes, trailing dots, and invalid DNS label lengths. URL parsing
@@ -164,7 +164,7 @@ export function predictMihomoRoute(input: MihomoRoutePredictionInput): MihomoRou
 
   for (let ruleIndex = 0; ruleIndex < orderedRules.length; ruleIndex++) {
     const rule = orderedRules[ruleIndex]
-    if (typeof rule !== 'string' || !rule.length || /[\x00-\x1f\x7f]/.test(rule)) return unknown('invalid-rule', ruleIndex)
+    if (typeof rule !== 'string' || !rule.length || /[^\x20-\x7e\x80-\uffff]/.test(rule)) return unknown('invalid-rule', ruleIndex)
     const fields = rule.split(',')
     const type = fields[0]
     let target: string

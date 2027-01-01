@@ -47,9 +47,14 @@ function fixture(fetch, AbortSignal = globalThis.AbortSignal) {
   return { svc, calls, events, timers, alarms, setProbe(fn) { probe = fn },
     advance(ms, run = true) {
       now += ms
-      if (run) for (const [fn, time] of [...alarms]) if (time <= now) { alarms.delete(fn); fn() }
+      if (!run) return
+      const scheduled = [...alarms]
+      for (const [fn, time] of scheduled) if (time <= now) { alarms.delete(fn); fn() }
     },
-    round() { for (const fn of [...timers]) fn() },
+    round() {
+      const scheduled = [...timers]
+      for (const fn of scheduled) fn()
+    },
     names: () => svc.getState().nodes.map(n => n.name) }
 }
 
