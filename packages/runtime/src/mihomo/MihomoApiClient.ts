@@ -86,8 +86,8 @@ export class MihomoApiClient {
     await this.request<void>('PUT', `/proxies/${encodeURIComponent(groupName)}`, { name: proxyName }, signal)
   }
 
-  async getProxyGroup(groupName: string, signal?: AbortSignal): Promise<{ all: string[] }> {
-    return this.request<{ all: string[] }>('GET', `/proxies/${encodeURIComponent(groupName)}`, undefined, signal)
+  async getProxyGroup(groupName: string, signal?: AbortSignal, requireSuccess = false): Promise<{ all: string[]; now?: string }> {
+    return this.request<{ all: string[]; now?: string }>('GET', `/proxies/${encodeURIComponent(groupName)}`, undefined, signal, requireSuccess)
   }
 
   // GET /proxies/{tag}/delay?timeout={ms}&url={testUrl}
@@ -176,7 +176,7 @@ export class MihomoApiClient {
     return this.request<T>('DELETE', path)
   }
 
-  private request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  private request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal, requireSuccess = false): Promise<T> {
     return new Promise((resolve, reject) => {
       const payload = body ? JSON.stringify(body) : undefined
 
@@ -198,7 +198,12 @@ export class MihomoApiClient {
         res.on('data', (chunk: Buffer) => chunks.push(chunk))
         res.on('end', () => {
           const text = Buffer.concat(chunks).toString()
-          if ((res.statusCode ?? 0) >= 400) {
+          const status = res.statusCode ?? 0
+          if (requireSuccess && (status < 200 || status >= 300)) {
+            reject(new Error('Controller readback failed'))
+            return
+          }
+          if (status >= 400) {
             reject(new Error(`Mihomo API error ${res.statusCode ?? 0}: ${text}`))
             return
           }

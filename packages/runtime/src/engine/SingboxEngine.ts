@@ -125,9 +125,24 @@ export class SingboxEngine implements VPNEngine {
       startup.check()
       const target = profile.selectedProxy
       if (target) {
+        const group = getSingboxSelectGroup()
         try {
-          await startup.request(signal => this.api!.selectProxy(getSingboxSelectGroup(), target, signal))
-        } catch { /* non-critical — proxy may not exist yet */ }
+          await startup.request(signal => this.api!.selectProxy(group, target, signal))
+        } catch {
+          startup.check()
+          // A lost acknowledgement or an already configured default can still be valid.
+          let confirmed = false
+          try {
+            const state = await startup.request(signal => this.api!.getProxyGroup(group, signal, true))
+            confirmed = state?.now === target && Array.isArray(state.all) &&
+              state.all.every(name => typeof name === 'string' && name.length > 0) &&
+              state.all.includes(target)
+          } catch {
+            // The controller error may include its raw response. Preserve cancellation only.
+            startup.check()
+          }
+          if (!confirmed) throw new Error('Sing-box initial proxy selection unconfirmed')
+        }
       }
 
       startup.check()
