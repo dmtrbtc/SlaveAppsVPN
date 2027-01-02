@@ -60,7 +60,9 @@ export interface VPNEngine {
 
   initialize(config: EngineInitConfig): Promise<void>
   start(profile: ConnectionProfile): Promise<void>
-  /** Interrupt pending startup before the serialized stop/replace reaches the engine. */
+  isSelectionUnconfirmed?(): boolean
+  markSelectionUnconfirmed?(): void
+  /** Interrupt pending startup or selection before the serialized stop/replace reaches the engine. */
   cancelStartup?(reason: 'stop' | 'replace'): void
   stop(reason?: StopReason): Promise<void>
   restart(reason: StopReason): Promise<void>

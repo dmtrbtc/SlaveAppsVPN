@@ -145,3 +145,96 @@ for (const action of ['timeout', 'stop', 'replace']) {
     await f.engine.stop()
   })
 }
+
+const hotProfile = selectedProxy => ({ selectedProxy, generatorSettings: { tunEnabled: false } })
+
+async function hotFixture(read) {
+  const f = selectionFixture(read)
+  f.engine.api.selectProxy = async () => {}
+  await f.start()
+  f.engine.api.selectProxy = async () => { throw Error('private controller response') }
+  f.engine.api.getProxyGroup = async (group, signal, strict) => {
+    assert.equal(group, 'SLAVE-SELECT')
+    assert.equal(strict, true)
+    return read(signal)
+  }
+  return f
+}
+
+test('hot lost reply accepts only the confirmed requested member', async () => {
+  const f = await hotFixture(() => ({ all: ['A', 'B'], now: 'B' }))
+  assert.equal(await f.engine.updateProfile(hotProfile('B')), 'hot')
+  assert.equal(f.engine.currentProfile.selectedProxy, 'B')
+  assert.equal(f.kills(), 0)
+  await f.engine.stop()
+})
+
+test('hot unknown blocks even identical selection until a fresh start', async () => {
+  for (const body of [undefined, { all: ['A', 'B'], now: 'A' }, { all: ['A'], now: 'B' },
+    { all: ['C'], now: 'C' }, { all: ['B', null], now: 'B' }]) {
+    const f = await hotFixture(() => body)
+    await assert.rejects(f.engine.updateProfile(hotProfile('B')), /^Error: Selection unconfirmed$/)
+    let writes = 0
+    f.engine.api.selectProxy = async () => { writes++ }
+    for (const target of ['A', 'B']) await assert.rejects(f.engine.updateProfile(hotProfile(target)))
+    assert.equal(writes, 0)
+    assert.equal(f.kills(), 0)
+    assert.equal(f.engine.getState(), 'running')
+    await f.engine.stop()
+    await f.start()
+    assert.equal(await f.engine.updateProfile(hotProfile('B')), 'hot')
+    assert.equal(writes, 2)
+    await f.engine.stop()
+  }
+})
+
+for (const reason of ['timeout', 'replace', 'stop']) {
+  test('hot readback cannot publish after ' + reason, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const pending = Promise.withResolvers()
+    const entered = Promise.withResolvers()
+    const f = await hotFixture(signal => { entered.resolve(signal); return pending.promise })
+    const outcome = f.engine.updateProfile(hotProfile('B')).catch(error => error)
+    const signal = await Promise.race([entered.promise, outcome.then(() => null)])
+    assert.ok(signal)
+    if (reason === 'timeout') t.mock.timers.tick(5000)
+    else if (reason === 'stop') await f.engine.stop()
+    else f.engine.cancelStartup('replace')
+    assert.equal((await outcome).message, 'Selection unconfirmed')
+    assert.equal(signal.aborted, true)
+    pending.resolve({ all: ['B'], now: 'B' })
+    await flush()
+    assert.equal(f.engine.currentProfile.selectedProxy, 'A')
+    assert.equal(f.kills(), reason === 'stop' ? 1 : 0)
+    if (reason !== 'stop') await f.engine.stop()
+  })
+}
+
+test('late application after GET A blocks same-hash skip and second PUT until reconnect', async () => {
+  const { RuntimeManager } = require('../dist/RuntimeManager')
+  const f = selectionFixture(() => {})
+  const manager = new RuntimeManager(() => f.engine)
+  f.engine.initialize = async () => {}
+  await manager.initialize('singbox', {})
+  let current = 'A'
+  const writes = []
+  f.engine.api.selectProxy = async (_, target) => {
+    writes.push(target)
+    if (target === 'B') throw Error('reply lost')
+    current = target
+  }
+  f.engine.api.getProxyGroup = async () => ({ all: ['A', 'B'], now: current })
+  await manager.connect(hotProfile('A'))
+  await assert.rejects(manager.updateProfile(hotProfile('B')), /Selection unconfirmed/)
+  current = 'B'
+  assert.equal(manager.isSelectionUnconfirmed(), true)
+  assert.equal(manager.getCurrentProfile().selectedProxy, 'A')
+  await assert.rejects(manager.updateProfile(hotProfile('A')), /Selection unconfirmed/)
+  assert.equal(current, 'B')
+  assert.deepEqual(writes, ['A', 'B'])
+  await manager.disconnect()
+  await manager.connect(hotProfile('A'))
+  assert.equal(manager.isSelectionUnconfirmed(), false)
+  assert.equal(current, 'A')
+  await manager.disconnect()
+})

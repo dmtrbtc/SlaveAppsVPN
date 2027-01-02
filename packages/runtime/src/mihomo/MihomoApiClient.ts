@@ -82,8 +82,8 @@ export class MihomoApiClient {
     await this.delete(`/connections/${encodeURIComponent(id)}`)
   }
 
-  async selectProxy(groupName: string, proxyName: string, signal?: AbortSignal): Promise<void> {
-    await this.request<void>('PUT', `/proxies/${encodeURIComponent(groupName)}`, { name: proxyName }, signal)
+  async selectProxy(groupName: string, proxyName: string, signal?: AbortSignal, requireSuccess = false): Promise<void> {
+    await this.request<void>('PUT', `/proxies/${encodeURIComponent(groupName)}`, { name: proxyName }, signal, requireSuccess)
   }
 
   async getProxyGroup(groupName: string, signal?: AbortSignal, requireSuccess = false): Promise<{ all: string[]; now?: string }> {

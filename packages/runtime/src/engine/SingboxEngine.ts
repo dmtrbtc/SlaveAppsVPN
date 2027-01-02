@@ -23,6 +23,8 @@ export class SingboxEngine implements VPNEngine {
 
   private startup: Startup | null = null
   private processGeneration = 0
+  private hotSelection: Startup | null = null
+  private unconfirmedGeneration: number | null = null
   private cancellationRevision = 0
   private shutdowns = 0
   private _engineVersion: string | null = null
@@ -74,6 +76,7 @@ export class SingboxEngine implements VPNEngine {
 
   cancelStartup(reason: 'stop' | 'replace'): void {
     ++this.cancellationRevision
+    this.hotSelection?.cancel()
     this.startup?.cancel()
     // A queued or direct stop owns cleanup. A replacement needs the old
     // startup to finish its own cleanup before the next start can run.
@@ -111,6 +114,7 @@ export class SingboxEngine implements VPNEngine {
       const generation = ++this.processGeneration
       await this.processManager.spawn((reason, code) => {
         if (generation !== this.processGeneration) return
+        this.hotSelection?.cancel()
         startup.cancel(new Error('Engine exited during startup'))
         this.onProcessExit(reason, code)
       })
@@ -179,6 +183,7 @@ export class SingboxEngine implements VPNEngine {
   private async stopProcess(reason: StopReason): Promise<void> {
     if (this.fsm.state === 'idle' && this.processManager.getPid() === null) return
 
+    this.hotSelection?.cancel()
     this.healthMonitor?.stop()
     this.trafficMonitor?.stop()
 
@@ -241,11 +246,52 @@ export class SingboxEngine implements VPNEngine {
     } catch { /* non-fatal */ }
   }
 
+  isSelectionUnconfirmed(): boolean {
+    return this.unconfirmedGeneration === this.processGeneration
+  }
+
+  markSelectionUnconfirmed(): void {
+    this.unconfirmedGeneration = this.processGeneration
+  }
+
+  private async selectHot(target: string): Promise<void> {
+    const group = getSingboxSelectGroup()
+    const generation = this.processGeneration
+    const operation = new Startup('Selection unconfirmed')
+    const write = new Startup('Selection timed out')
+    this.hotSelection = operation
+    // Reserve the final two seconds for readback inside the five-second IPC operation budget.
+    operation.begin(5000)
+    write.begin(3000)
+    try {
+      try {
+        await operation.request(() => write.request(signal => this.api!.selectProxy(group, target, signal, true)))
+      } catch {
+        operation.check()
+        // A snapshot of the old member cannot rule out a late write.
+        const state = await operation.request(signal => this.api!.getProxyGroup(group, signal, true))
+        if (state?.now !== target || !Array.isArray(state.all) ||
+          !state.all.every(name => typeof name === 'string' && name.length > 0) ||
+          !state.all.includes(target)) throw new Error('Selection unconfirmed')
+      }
+      operation.check()
+      if (generation !== this.processGeneration || this.fsm.state !== 'running') throw new StartupCancelled()
+    } catch {
+      if (generation === this.processGeneration) this.markSelectionUnconfirmed()
+      throw new Error('Selection unconfirmed')
+    } finally {
+      write.cancel()
+      operation.finish()
+      if (this.hotSelection === operation) this.hotSelection = null
+    }
+  }
+
   async updateProfile(profile: ConnectionProfile): Promise<HotReloadType> {
     this.requireInitialized()
     if (!this.currentProfile) throw new Error('Engine not started')
     if (this.fsm.state !== 'running') throw new Error(`Cannot update profile in state: ${this.fsm.state}`)
 
+    if (this.isSelectionUnconfirmed() || this.hotSelection) throw new Error('Selection unconfirmed')
     const previousProfile = this.currentProfile
     if (connectionProfilesEqual(previousProfile, profile)) return 'none'
     const reloadType = this.classifyProfileChange(previousProfile, profile)
@@ -256,7 +302,13 @@ export class SingboxEngine implements VPNEngine {
           break
         case 'hot':
           if (profile.selectedProxy) {
-            await this.api!.selectProxy(getSingboxSelectGroup(), profile.selectedProxy)
+            const revision = this.cancellationRevision
+            const generation = this.processGeneration
+            await this.selectHot(profile.selectedProxy)
+            if (generation !== this.processGeneration || revision !== this.cancellationRevision || this.fsm.state !== 'running') {
+              if (generation === this.processGeneration) this.markSelectionUnconfirmed()
+              throw new Error('Selection unconfirmed')
+            }
           }
           break
 
@@ -270,7 +322,7 @@ export class SingboxEngine implements VPNEngine {
       }
       this.currentProfile = profile
     } catch (error) {
-      this.currentProfile = previousProfile
+      if (reloadType !== 'hot') this.currentProfile = previousProfile
       throw error
     }
 

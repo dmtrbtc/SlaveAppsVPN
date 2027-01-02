@@ -52,6 +52,7 @@ export const CabinetAutopaySchema = z.object({
 })
 
 export const VpnSetModeSchema = z.object({
+  requestId: z.string().uuid().optional(),
   mode: z.enum(['full', 'bypass', 'blocked', 'split', 'custom']),
 })
 

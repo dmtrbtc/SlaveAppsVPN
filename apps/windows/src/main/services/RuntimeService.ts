@@ -1,5 +1,5 @@
 import type { VPNMode } from '@slave-vpn/shared'
-import type { WindowsVpnStatus, VPNConnectivityInfo, ProxyEntry, ActiveConnectionsSnapshot } from '../../shared/ipc/types'
+import type { ModeAuthority, WindowsVpnStatus, VPNConnectivityInfo, ProxyEntry, ActiveConnectionsSnapshot } from '../../shared/ipc/types'
 import type { ConfigUpdateReason } from './impl/RuntimeServiceImpl'
 
 export type ProxySelectionOutcome = 'applied' | 'auto' | 'superseded'
@@ -9,7 +9,7 @@ export interface RuntimeService {
   disconnect(): Promise<void>
   getStatus(): WindowsVpnStatus
   getState(): string
-  setMode(mode: VPNMode): Promise<void>
+  setMode(mode: VPNMode, requestId?: string, onAdmit?: (owner: ModeAuthority) => void): Promise<void>
   getEngineVersion(): string | null
   getConnectivity(): Promise<VPNConnectivityInfo | null>
   probeProxyLatency(tag: string, testUrl: string, timeoutMs: number): Promise<number | null>

@@ -263,6 +263,7 @@ function useBestNode(servers: Server[], latencyMap: Map<string, number | null>):
 
 export function ServersPage() {
   const status = useVpnStore(selectVpnStatus)
+  const unconfirmed = !IS_MOBILE && status.selection?.unconfirmed
   const { notify, serverFavorites, toggleServerFavorite } = useUIStore()
   const { data: servers = [], isLoading, error, refetch, isFetching } = useServers()
   const { data: settings } = useSettings()
@@ -478,6 +479,11 @@ export function ServersPage() {
         </header>
       ) : (
         <div className="px-6 py-4 border-b border-border bg-bg-base shrink-0">
+          {unconfirmed && (
+            <p role="status" className="mb-3 text-sm text-text-primary">
+              Выбор сервера не подтверждён. Отключите VPN и подключитесь снова.
+            </p>
+          )}
           <div className="flex items-center justify-between mb-3">
             <div className="flex items-baseline gap-2">
               <h2 className="text-[15px] font-semibold text-text-primary">Серверы</h2>
@@ -627,7 +633,7 @@ export function ServersPage() {
                   health={serverHealth[server.name]}
                   isProbing={probing && !latencyMap.has(server.name)}
                   isSelected={(!IS_MOBILE || !autoActive) && selectedProxy === server.id}
-                  isActive={status.state === 'connected' && (activeProxy === server.id || status.serverName === server.name)}
+                  isActive={!unconfirmed && status.state === 'connected' && (activeProxy === server.id || status.serverName === server.name)}
                   isFav={serverFavorites.includes(server.id)}
                   isConnecting={connectingId === server.id}
                   onSelect={() => void handleSelect(server)}

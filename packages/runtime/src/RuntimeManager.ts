@@ -120,6 +120,7 @@ export class RuntimeManager {
     const revision = this.lifecycleRevision
     return this.enqueue(async () => {
       if (revision !== this.lifecycleRevision || this.disposed) return 'none' as const
+      if (this.isSelectionUnconfirmed()) throw new Error('Selection unconfirmed')
       const retained = this.engineProfile
       const retainedMatches = retained !== null && fingerprintConnectionProfile(retained) === nextHash
       if (this.appliedProfileHash === nextHash && retainedMatches) return 'none' as const
@@ -131,11 +132,22 @@ export class RuntimeManager {
       // The engine may have completed a reload, but a retired lifecycle must
       // not publish that result as the current profile or a current reload.
       // Use the existing stale-operation sentinel, not a native ACK.
-      if (revision !== this.lifecycleRevision || this.disposed) return 'none' as const
+      if (revision !== this.lifecycleRevision || this.disposed) {
+        if (result === 'hot') this.engine!.markSelectionUnconfirmed?.()
+        return 'none' as const
+      }
       // Only advance the last-known-good profile after the engine accepted it.
       this.publishProfile(acceptedInput)
       return result
     })
+  }
+
+  supportsSelectionConfirmation(): boolean {
+    return typeof this.engine?.isSelectionUnconfirmed === 'function'
+  }
+
+  isSelectionUnconfirmed(): boolean {
+    return this.engine?.isSelectionUnconfirmed?.() === true
   }
 
   getCurrentProfile(): ConnectionProfile | null {

@@ -42,10 +42,14 @@ export class Startup {
     }
   }
 
-  async waitForApi(api: MihomoApiClient, timeoutMs: number): Promise<void> {
+  begin(timeoutMs: number): void {
     this.check()
     this.deadline = performance.now() + timeoutMs
     this.timer = setTimeout(() => this.cancel(new Error(this.timeoutMessage)), timeoutMs)
+  }
+
+  async waitForApi(api: MihomoApiClient, timeoutMs: number): Promise<void> {
+    this.begin(timeoutMs)
     while (!await this.request(signal => api.isAlive(signal))) {
       let poll: NodeJS.Timeout | undefined
       try {

@@ -1,6 +1,6 @@
 import { IpcChannel } from '../../../shared/ipc/channels'
 import { VpnSetModeSchema, EmptySchema } from '../../../shared/ipc/schemas'
-import { errResult, okResult } from '../../../shared/ipc/types'
+import { errResult, okResult, type ModeAuthority, type ModeReceipt } from '../../../shared/ipc/types'
 import { handleIpc, services } from '../registry'
 import type { RuntimeService } from '../../services/RuntimeService'
 import { INITIAL_VPN_STATUS } from '@slave-vpn/shared'
@@ -39,8 +39,31 @@ export function registerVpnHandlers(): void {
       return errResult('NOT_INITIALIZED', 'VPN runtime not yet initialized')
     }
     const runtime = services.resolve<RuntimeService>('runtime')
-    await runtime.setMode(data.mode)
-    return okResult(undefined)
+    const { requestId } = data
+    let admitted: ModeAuthority | undefined
+    const receipt = (outcome: 'saved' | 'MODE_NOT_SAVED' | 'failed'): { modeReceipt?: ModeReceipt } =>
+      requestId && admitted ? { modeReceipt: { requestId, outcome, authority: admitted } } : {}
+    try {
+      await runtime.setMode(data.mode, requestId, requestId ? owner => { admitted = owner } : undefined)
+      return { ...okResult(undefined), ...receipt('saved') }
+    } catch (err) {
+      const code = err instanceof Error && 'code' in err ? err.code : undefined
+      if (code === 'MODE_BUSY' && !admitted) {
+        const modeReceipt: ModeReceipt | undefined = requestId ? { requestId, outcome: 'MODE_BUSY' } : undefined
+        return { ...errResult('MODE_BUSY', 'Режим меняется. Дождитесь завершения переподключения.'),
+          ...(modeReceipt ? { modeReceipt } : {}) }
+      }
+      if (code === 'PROXY_UNCONFIRMED') {
+        return { ...errResult('PROXY_UNCONFIRMED', 'Выбор сервера не подтверждён. Переподключите VPN.'), ...receipt('failed') }
+      }
+      if (code === 'MODE_NOT_SAVED') {
+        return { ...errResult('MODE_NOT_SAVED', 'Режим применён, но сохранить настройку не удалось.'), ...receipt('MODE_NOT_SAVED') }
+      }
+      if (requestId && admitted) {
+        return { ...errResult('MODE_FAILED', 'Не удалось изменить режим VPN.'), ...receipt('failed') }
+      }
+      throw err
+    }
   })
 
   handleIpc(IpcChannel.VPN_GET_CONNECTIVITY, EmptySchema, async () => {
@@ -62,6 +85,9 @@ export function registerVpnHandlers(): void {
       if (snapshot.selection?.target !== payload.proxyName) return errResult('PROXY_SUPERSEDED', 'Выбор изменился.')
       return okResult(snapshot)
     } catch (err) {
+      if (err instanceof Error && 'code' in err && err.code === 'PROXY_UNCONFIRMED') {
+        return errResult('PROXY_UNCONFIRMED', 'Выбор сервера не подтверждён. Переподключите VPN.')
+      }
       return errResult('SET_PROXY_ERROR', err instanceof Error ? err.message : String(err))
     }
   })

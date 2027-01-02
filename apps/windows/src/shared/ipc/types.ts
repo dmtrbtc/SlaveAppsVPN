@@ -172,12 +172,13 @@ export type CabinetSetAutopayResult = IpcResult<void>
 // ─── VPN ─────────────────────────────────────────────────────────────────────
 
 export interface VpnSetModePayload {
+  requestId?: string
   mode: VPNMode
 }
 
 export type VpnConnectResult = IpcResult<void>
 export type VpnDisconnectResult = IpcResult<void>
-export type VpnGetStatusResult = IpcResult<VPNStatus>
+export type VpnGetStatusResult = IpcResult<WindowsVpnStatus>
 
 // ─── Subscription ─────────────────────────────────────────────────────────────
 
@@ -613,8 +614,19 @@ export interface ProxyEntry {
 }
 
 // Windows publishes a committed target separately from the observed leaf.
-export type SelectionSnapshot = { sequence: number; target: string | null }
-export type WindowsVpnStatus = VPNStatus & { selection?: SelectionSnapshot }
+export type SelectionSnapshot = { sequence: number; target: string | null; unconfirmed?: true }
+// The service owns admission order. UUIDs correlate attempts only.
+export type ModeAuthority = { source: string; epoch: number; revision: number; requestId?: string }
+export type ModeReceipt =
+  | { requestId: string; outcome: 'MODE_BUSY' }
+  | { requestId: string; outcome: 'saved' | 'MODE_NOT_SAVED' | 'failed'; authority: ModeAuthority }
+export type WindowsVpnStatus = VPNStatus & {
+  selection?: SelectionSnapshot
+  modeRequestId?: string
+  modeAuthority?: ModeAuthority
+  // Refusals scoped to this admission. Absence provides no evidence of acceptance.
+  modeBusyRequests?: string[]
+}
 export type VpnSetProxyResult = IpcResult<void | WindowsVpnStatus>
 export type VpnGetProxyListResult = IpcResult<ProxyEntry[]>
 
@@ -1059,7 +1071,7 @@ export interface SlaveVPNBridge {
     connect: () => Promise<VpnConnectResult>
     disconnect: () => Promise<VpnDisconnectResult>
     getStatus: () => Promise<VpnGetStatusResult>
-    setMode: (payload: VpnSetModePayload) => Promise<IpcResult<void>>
+    setMode: (payload: VpnSetModePayload) => Promise<IpcResult<void> & { modeReceipt?: ModeReceipt }>
     getConnectivity: () => Promise<VpnGetConnectivityResult>
     setProxy: (payload: VpnSetProxyPayload) => Promise<VpnSetProxyResult>
     getProxyList: () => Promise<VpnGetProxyListResult>

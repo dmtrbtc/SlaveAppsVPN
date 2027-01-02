@@ -2,7 +2,7 @@ import { create } from 'zustand'
 import { subscribeWithSelector } from 'zustand/middleware'
 import type { VPNStatus, TrafficStats, VPNMode } from '@slave-vpn/shared'
 import { INITIAL_VPN_STATUS, EMPTY_TRAFFIC_STATS } from '@slave-vpn/shared'
-import type { WindowsVpnStatus, VpnHealthPayload, ProxyEntry, BalancerState, BalancerMode } from '@shared/ipc/types'
+import type { ModeAuthority, WindowsVpnStatus, VpnHealthPayload, ProxyEntry, BalancerState, BalancerMode } from '@shared/ipc/types'
 import { vpnApi, settingsApi, events } from '../lib/api'
 import { IS_MOBILE } from '../lib/platform'
 import { CONNECTION_AUTO_GROUP, autoTargetUsesProxyGroup, planManualTarget } from './connection-target'
@@ -12,7 +12,7 @@ import { CONNECTION_AUTO_GROUP, autoTargetUsesProxyGroup, planManualTarget } fro
 export const AUTO_GROUP = CONNECTION_AUTO_GROUP
 
 interface VpnStore {
-  status: VPNStatus
+  status: WindowsVpnStatus
   traffic: TrafficStats
   health: VpnHealthPayload | null
   engineVersion: string | null
@@ -88,6 +88,10 @@ function projectStatus(prev: VpnStore, status: WindowsVpnStatus) {
   if (IS_MOBILE) return snapshot
   if (status.selection) {
     selectionSequence = status.selection.sequence
+    if (status.selection.unconfirmed) {
+      modeGeneration++
+      return { ...snapshot, selectedProxy: null, activeProxy: null }
+    }
     const target = status.selection.target
     if (target && target !== prev.selectedProxy) {
       proxyEventGeneration++
@@ -102,6 +106,44 @@ function projectStatus(prev: VpnStore, status: WindowsVpnStatus) {
 let statusReadGeneration = 0
 let connectGeneration = 0
 let selectionGeneration = 0
+let modeGeneration = 0
+// An attempt stays relevant to older calls even if its own transport has already failed.
+// Limit retained UUIDs per call. Overflow only prevents a claim of current success.
+type ModeAttempt = { later: Set<string>; overflow: boolean }
+const pendingModes = new Map<string, ModeAttempt>()
+
+function trackModeAttempt(requestId: string): ModeAttempt {
+  for (const earlier of pendingModes.values()) {
+    if (earlier.later.size < 32) earlier.later.add(requestId)
+    else earlier.overflow = true
+  }
+  const attempt = { later: new Set<string>(), overflow: false }
+  pendingModes.set(requestId, attempt)
+  return attempt
+}
+
+function hasUnresolvedAttempt(attempt: ModeAttempt, snapshot: WindowsVpnStatus): boolean {
+  if (attempt.overflow) return true
+  for (const id of attempt.later) {
+    if (!snapshot.modeBusyRequests?.includes(id)) return true
+  }
+  return false
+}
+
+function sameAdmission(a: ModeAuthority | undefined, b: ModeAuthority): boolean {
+  return a?.source === b.source && a.epoch === b.epoch && a.revision === b.revision &&
+    a.requestId === b.requestId
+}
+
+function retireForeignModeRequest(status: WindowsVpnStatus, previous: WindowsVpnStatus): void {
+  const owner = status.modeAuthority
+  const tag = status.modeRequestId
+  if (owner?.requestId && pendingModes.has(owner.requestId) &&
+      (tag === owner.requestId || (!tag && status.state === 'connected' &&
+        previous.modeRequestId === owner.requestId && sameAdmission(previous.modeAuthority, owner)))) return
+  modeGeneration++
+}
+
 let proxyEventGeneration = 0
 let lastProxyEvent: string | null = null
 
@@ -125,6 +167,7 @@ export const useVpnStore = create<VpnStore>()(
       if (signal?.aborted) return
       const state = get().status.state
       if (state === 'connecting' || state === 'connected') return
+      if (!IS_MOBILE) modeGeneration++
       const { status, connectionStartedAt, reconnectAttempts } = get()
       const attempt = ++connectGeneration
       const ownsPending = () => attempt === connectGeneration && get().status.state === 'connecting'
@@ -151,7 +194,10 @@ export const useVpnStore = create<VpnStore>()(
     },
 
     disconnect: async () => {
-      if (!IS_MOBILE) selectionGeneration++
+      if (!IS_MOBILE) {
+        selectionGeneration++
+        modeGeneration++
+      }
       const state = get().status.state
       if (state === 'disconnecting' || state === 'disconnected') return
       set(s => ({
@@ -187,8 +233,85 @@ export const useVpnStore = create<VpnStore>()(
     },
 
     setMode: async (mode: VPNMode) => {
-      await vpnApi.setMode(mode)
-      set(s => ({ status: { ...s.status, mode } }))
+      if (IS_MOBILE) {
+        await vpnApi.setMode(mode)
+        set(s => ({ status: { ...s.status, mode } }))
+        return
+      }
+      // A refused overlap must not retire the in-flight restart or its save result.
+      const current = get().status
+      if (current.modeRequestId && pendingModes.has(current.modeRequestId) && current.state !== 'connected') {
+        throw Object.assign(new Error('Режим меняется. Дождитесь завершения переподключения.'), { code: 'MODE_BUSY' })
+      }
+      const generation = modeGeneration
+      const requestId = crypto.randomUUID()
+      const attempt = trackModeAttempt(requestId)
+      try {
+        const response = await vpnApi.requestMode(mode, requestId).catch(() => undefined)
+        const receipt = response?.modeReceipt
+        const saved = response?.ok && receipt?.requestId === requestId &&
+          receipt.outcome === 'saved' && receipt.authority.requestId === requestId
+        const historical = (reason: string) => Object.assign(
+          new Error('Предыдущий режим сохранён. ' + reason),
+          { code: 'MODE_HISTORICAL', savedMode: mode }
+        )
+        const stale = () => saved
+          ? historical('Состояние VPN изменилось. Проверьте текущий режим.')
+          : new Error('Состояние VPN изменилось. Проверьте текущий режим.')
+        const uncertain = () => saved
+          ? historical('Текущее состояние VPN не подтверждено.')
+          : new Error('Сохранение режима не подтверждено. Проверьте текущий режим.')
+        if (receipt?.requestId === requestId && receipt.outcome === 'MODE_BUSY' &&
+            response && !response.ok && response.error.code === 'MODE_BUSY') {
+          for (const earlier of pendingModes.values()) earlier.later.delete(requestId)
+          throw Object.assign(new Error(response.error.message), { code: response.error.code })
+        }
+        if (response && !response.ok && response.error.code === 'PROXY_UNCONFIRMED' &&
+            get().status.selection?.unconfirmed) {
+          throw Object.assign(new Error(response.error.message), { code: response.error.code })
+        }
+        if (generation !== modeGeneration) throw stale()
+        const owner = receipt?.requestId === requestId && receipt.outcome !== 'MODE_BUSY'
+          ? receipt.authority : undefined
+        const seen = get().status.modeAuthority
+        if (!owner && seen && seen.requestId !== requestId &&
+            seen.revision !== current.modeAuthority?.revision) throw stale()
+        if (owner && seen && (seen.source !== owner.source || seen.epoch !== owner.epoch ||
+            seen.revision > owner.revision)) throw stale()
+
+        // Reconcile once, read-only. Neither an equal mode nor a busy sibling proves a save.
+        const observed = await vpnApi.getStatus().catch(() => undefined)
+        if (generation !== modeGeneration) throw stale()
+        if (!observed?.modeAuthority || !observed.selection) throw uncertain()
+        if (!outdated(observed)) {
+          if (observed.state !== get().status.state) {
+            retireForeignModeRequest(observed, get().status)
+            selectionGeneration++
+          }
+          statusReadGeneration++
+          connectGeneration++
+          set(s => projectStatus(s, observed))
+        }
+        const latest = get().status
+        if (latest.selection?.unconfirmed && response && !response.ok && response.error.code === 'PROXY_UNCONFIRMED') {
+          throw Object.assign(new Error(response.error.message), { code: response.error.code })
+        }
+        if (generation !== modeGeneration || latest.selection?.unconfirmed) throw stale()
+        if (!response || !owner || !receipt || owner.requestId !== requestId) {
+          if (latest.modeAuthority?.requestId !== requestId && latest.modeAuthority?.revision !== current.modeAuthority?.revision) throw stale()
+          throw uncertain()
+        }
+        if (!sameAdmission(latest.modeAuthority, owner)) throw stale()
+        if (!response.ok) throw Object.assign(new Error(response.error.message), { code: response.error.code })
+        if (!saved || latest.mode !== mode || latest.state !== current.state) throw stale()
+        // Finish synchronously at the observed frontier. Never await a sibling that may
+        // itself be waiting for this result, or replay a write to find out what happened.
+        if (hasUnresolvedAttempt(attempt, latest)) {
+          throw historical('Результат следующего запроса ещё не подтверждён.')
+        }
+      } finally {
+        pendingModes.delete(requestId)
+      }
     },
 
     fetchStatus: async (signal) => {
@@ -202,7 +325,10 @@ export const useVpnStore = create<VpnStore>()(
           if (outdated(status) || generation !== statusReadGeneration || get().status !== previous) return
           if (previous.state === 'disconnecting' && status.state === 'connected') return
         }
-        if (!IS_MOBILE && status.state !== previous.state) selectionGeneration++
+        if (!IS_MOBILE && status.state !== previous.state) {
+          selectionGeneration++
+          retireForeignModeRequest(status, get().status)
+        }
         connectGeneration++
         set(s => projectStatus(s, status))
       } catch {
@@ -233,6 +359,7 @@ export const useVpnStore = create<VpnStore>()(
         return 'mobile'
       }
 
+      if (get().status.selection?.unconfirmed) throw new Error('Выбор сервера не подтверждён. Переподключите VPN.')
       const state = get().status.state
       if (state !== 'connected' && state !== 'disconnected' && state !== 'error') {
         throw new Error('Дождитесь окончания переключения VPN.')
@@ -313,7 +440,10 @@ export const useVpnStore = create<VpnStore>()(
       const unsubStatus = events.onVpnStatus(status => {
         if (outdated(status)) return
         if (!IS_MOBILE) statusReadGeneration++
-        if (!IS_MOBILE && status.state !== get().status.state) selectionGeneration++
+        if (!IS_MOBILE && status.state !== get().status.state) {
+          selectionGeneration++
+          retireForeignModeRequest(status, get().status)
+        }
         connectGeneration++
         set(s => projectStatus(s, status))
       })
