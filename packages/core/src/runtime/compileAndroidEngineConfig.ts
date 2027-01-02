@@ -5,7 +5,7 @@ import {
 } from '@slave-vpn/config'
 import { applyAndroidDnsPolicy } from '@slave-vpn/dns'
 import type { VPNMode } from '@slave-vpn/shared'
-import { resolveDohUrl, type DohProviderSetting } from '../dns/dohProviders.js'
+import { DOH_PROVIDERS, resolveDohUrl, type DohProviderSetting } from '../dns/dohProviders.js'
 import { resolveDnsProfile } from '../dns/resolveDnsProfile.js'
 import type { DnsPresetName, DnsProfileConfig, DnsStrategyName } from '../dns/types.js'
 import { resolveRoutingPolicyForMode } from '../routing/composeRoutingPolicy.js'
@@ -34,7 +34,9 @@ export interface CompileAndroidEngineConfigInput {
   aggregationWarnings?: readonly string[]
   vpnMode: VPNMode
   selectedProxy?: string
+  embeddedFinalMask?: boolean
   utlsFingerprint?: string
+  nodeFingerprints?: Record<string, string>
   dohProvider: DohProviderSetting
   dnsPreset?: DnsPresetName
   dnsStrategy?: DnsStrategyName
@@ -126,6 +128,10 @@ export async function compileAndroidEngineConfig(
   )
   const hasCustomResolvers = (input.customDnsProfile?.customResolvers?.length ?? 0) > 0
 
+  const nodeDohAlternate = !hasCustomResolvers && input.dnsPreset !== 'custom' && input.dohProvider?.id !== 'custom'
+    ? DOH_PROVIDERS.find(provider => provider.doh === dohUrl)?.alternateDoh
+    : undefined
+
   const generatorSettings: GeneratorSettings = {
     // SlaveVpnService injects the Android TUN fd block natively.
     tunEnabled: false,
@@ -134,17 +140,40 @@ export async function compileAndroidEngineConfig(
     dnsOverHttps: dohUrl,
     fallbackDns: ['8.8.8.8', '1.1.1.1'],
     mixedPort: 7890,
+    // Battery: a 15s TCP keep-alive on every proxied socket keeps the cellular
+    // modem from ever idling — 30s halves the wakeups at a minor reconnect-latency
+    // cost (network hand-offs still trigger an instant full reconnect natively).
+    keepAliveIntervalSeconds: 30,
+    mobileAutoRecovery: true,
+    // Battery: 'info' logs every connection open/close across the JNI boundary;
+    // 'warning' keeps the diagnostics ring buffer for real problems only.
+    logLevel: 'warning',
   }
+
+  // Damaged pqv values are stripped by the shared generator so one bad link
+  // can't kill the whole config; surface the affected nodes as warnings.
+  const mldsa65Warnings: string[] = []
 
   const generated = buildEngineConfig({
     subscriptionYaml,
+    embeddedFinalMask: input.embeddedFinalMask === true,
     vpnMode: input.vpnMode,
     ...(input.selectedProxy ? { selectedProxy: input.selectedProxy } : {}),
     settings: generatorSettings,
     utlsFingerprint: input.utlsFingerprint ?? 'randomized',
+    ...(input.nodeFingerprints ? { nodeFingerprints: input.nodeFingerprints } : {}),
+    onMldsa65Sanitized: (nodes) => {
+      for (const node of nodes) {
+        mldsa65Warnings.push(
+          `узел ${node.name}: ключ проверки ML-DSA (pqv) повреждён (${node.length} символов вместо 2603) — ` +
+            'верификация отключена, классическая REALITY-аутентификация сохранена; запросите новую ссылку',
+        )
+      }
+    },
     apiPort: 9090,
     apiSecret: input.apiSecret,
     dnsProfile: applyAndroidDnsPolicy(sharedDnsProfile, {
+      ...(nodeDohAlternate ? { nodeDohAlternate } : {}),
       nodeDomainSuffixes,
       ruDirectDns:
         input.vpnMode === 'bypass' ||
@@ -195,6 +224,7 @@ export async function compileAndroidEngineConfig(
     warnings: [
       ...(input.aggregationWarnings ?? []),
       ...generated.warnings,
+      ...mldsa65Warnings,
       ...composed.warnings,
       ...geositeWarnings,
       ...(composed.valid ? [] : composed.errors.map((error) => `routing: ${error}`)),

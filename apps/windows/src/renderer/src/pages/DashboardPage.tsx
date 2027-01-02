@@ -15,6 +15,7 @@ import { SubscriptionExpiryBanner } from '../components/subscriptions/Subscripti
 import { Badge } from '../components/ui/badge'
 import { Button } from '../components/ui/button'
 import { StatTile } from '../components/ui/stat-tile'
+import { isAppVisible } from '../android/app-visibility'
 import {
   useVpnStore,
   selectVpnStatus,
@@ -49,7 +50,9 @@ function UptimeClock({ connectedAt }: { connectedAt: number | null }) {
   const [, tick] = useState(0)
   useEffect(() => {
     if (!connectedAt) return
-    const t = setInterval(() => tick(n => n + 1), 1000)
+    // Re-render only while the app is on screen — a backgrounded 1s render
+    // loop keeps the WebView out of deep idle for no visible benefit.
+    const t = setInterval(() => { if (isAppVisible()) tick(n => n + 1) }, 1000)
     return () => clearInterval(t)
   }, [connectedAt])
   return <>{connectedAt ? formatUptime(connectedAt) : '—'}</>
@@ -70,7 +73,7 @@ function StatusBar() {
   const stateLabel =
     state === 'connected'    ? 'Защищено' :
     state === 'connecting'   ? 'Подключение...' :
-    state === 'reconnecting' ? 'Переподключение...' :
+    state === 'reconnecting' ? (status.networkRecovery === 'waiting' ? 'Ожидание сети' : 'Переподключение...') :
     state === 'disconnecting'? 'Отключение...' :
     state === 'error'        ? 'Ошибка' :
     'Не защищено'
@@ -196,7 +199,7 @@ function StatsRow() {
 
 // ─── Right column content (varies by state) ───────────────────────────────────
 
-function RightColumn() {
+function RightColumn({ canCancelRecovery }: { canCancelRecovery: boolean }) {
   const state = useVpnStore(selectConnectionState)
   const attempts = useVpnStore(selectReconnectAttempts)
   const startedAt = useVpnStore(selectConnectionStartedAt)
@@ -214,7 +217,11 @@ function RightColumn() {
             className="flex flex-col gap-3"
           >
             {state === 'reconnecting' && attempts > 0 && (
-              <ReconnectDisplay attempts={attempts} startedAt={startedAt} />
+              <ReconnectDisplay
+                attempts={attempts}
+                startedAt={startedAt}
+                canCancelRecovery={canCancelRecovery}
+              />
             )}
             <ConnectionPhaseTracker connectionState={state} />
           </motion.div>
@@ -250,11 +257,12 @@ function RightColumn() {
 
 export function DashboardPage() {
   const state = useVpnStore(selectConnectionState)
+  const { networkRecovery } = useVpnStore(selectVpnStatus)
   const connect = useVpnStore(s => s.connect)
   const disconnect = useVpnStore(s => s.disconnect)
 
   const handleToggle = () => {
-    if (state === 'connected') void disconnect()
+    if (state === 'connected' || networkRecovery) void disconnect()
     else if (state === 'disconnected' || state === 'error') void connect()
   }
 
@@ -288,6 +296,7 @@ export function DashboardPage() {
             >
               <AuroraOrb
                 state={state}
+                networkRecovery={networkRecovery}
                 onToggle={handleToggle}
                 size={200}
               />
@@ -301,7 +310,7 @@ export function DashboardPage() {
             transition={{ delay: 0.1, duration: 0.3, ease: [0.4, 0, 0.2, 1] }}
             className="rounded-lg border border-border bg-bg-primary p-5 h-full min-h-0 overflow-hidden"
           >
-            <RightColumn />
+            <RightColumn canCancelRecovery={Boolean(networkRecovery)} />
           </motion.div>
         </div>
 

@@ -1,7 +1,12 @@
+import { Startup, StartupCancelled } from '../engine/Startup'
 import fs from 'fs/promises'
 import path from 'path'
-import { sleep, VPN, EMPTY_TRAFFIC_STATS } from '@slave-vpn/shared'
-import { generateMihomoConfig, getSelectGroupName } from '@slave-vpn/config'
+import { VPN, EMPTY_TRAFFIC_STATS } from '@slave-vpn/shared'
+import { buildXrayFinalMaskSidecar, generateMihomoConfig, getSelectGroupName, parseProxiesFromYaml,
+  XRAY_FINALMASK_OUTBOUND, type ParsedProxy } from '@slave-vpn/config'
+import { randomBytes } from 'node:crypto'
+import { createServer } from 'node:net'
+import { FinalMaskSidecarProcess } from '../xray/FinalMaskSidecarProcess'
 import { RuntimeStateMachine } from '../state/RuntimeStateMachine'
 import { EngineEventBus } from '../engine/EngineEvents'
 import type { EngineEventName, EngineEventHandler, Unsubscribe } from '../engine/EngineEvents'
@@ -16,15 +21,22 @@ import { TrafficMonitor } from './TrafficMonitor'
 import { connectionProfilesEqual } from '../profile/ConnectionProfileFingerprint'
 
 const API_READY_TIMEOUT_MS = 15_000
-const API_POLL_INTERVAL_MS = 500
 
 export class MihomoEngine implements VPNEngine {
   readonly engineType = 'mihomo' as const
 
+  private startup: Startup | null = null
+  private processGeneration = 0
+  private cancellationRevision = 0
   private _engineVersion: string | null = null
   private readonly fsm = new RuntimeStateMachine()
   private readonly events = new EngineEventBus()
   private readonly processManager = new ProcessManager(this.events)
+  private sidecarStart: Promise<void> | null = null
+  private sidecarDrain: Promise<void> | null = null
+  private shutdowns = 0
+  private readonly finalMaskSidecars: FinalMaskSidecarProcess[] = []
+  private readonly finalMaskProxies = new Map<string, ParsedProxy>()
 
   private initConfig: EngineInitConfig | null = null
   private currentProfile: ConnectionProfile | null = null
@@ -56,11 +68,36 @@ export class MihomoEngine implements VPNEngine {
       throw new Error(`Cannot start engine in state: ${state}`)
     }
 
+    if (this.shutdowns) throw new Error('Engine shutdown in progress')
+    if (this.startup) throw new Error('Connection already in progress')
+    const startup = new Startup('Mihomo API did not become ready within timeout')
+    this.startup = startup
+    try {
+      await this.startOwned(profile, startup, allowUnavailableSelection)
+    } finally {
+      startup.finish()
+      if (this.startup === startup) this.startup = null
+    }
+  }
+
+  cancelStartup(reason: 'stop' | 'replace'): void {
+    ++this.cancellationRevision
+    this.startup?.cancel()
+    // A queued or direct stop owns cleanup. A replacement needs the old
+    // startup to finish its own cleanup before the next start can run.
+    if (reason === 'stop') this.startup = null
+  }
+
+  private async startOwned(profile: ConnectionProfile, startup: Startup, allowUnavailableSelection: boolean): Promise<void> {
+    const state = this.fsm.state
     // A failed termination can leave the old process alive even in error state.
     // Confirm its exit before touching its config or starting a replacement.
     if (this.processManager.getPid() !== null) {
       await this.processManager.kill('intentional')
+      startup.check()
     }
+    await this.stopFinalMaskSidecars()
+    startup.check()
 
     // Error is a terminal state — reset to idle before transitioning to starting
     if (state === 'error') {
@@ -73,7 +110,20 @@ export class MihomoEngine implements VPNEngine {
     this.currentProfile = profile
 
     try {
+      // Publish the acquisition before it can yield a child to a concurrent stop.
+      const pending = Promise.resolve().then(() => {
+        startup.check()
+        return this.startFinalMaskSidecars(profile, startup)
+      })
+      this.sidecarStart = pending
+      try {
+        await pending
+      } finally {
+        if (this.sidecarStart === pending) this.sidecarStart = null
+      }
+      startup.check()
       await this.writeConfig(profile)
+      startup.check()
 
       this.processManager.configure({
         binaryPath: this.initConfig!.binaryPath,
@@ -83,29 +133,36 @@ export class MihomoEngine implements VPNEngine {
         apiSecret: this.initConfig!.apiSecret,
       })
 
+      const generation = ++this.processGeneration
       await this.processManager.spawn((reason, code) => {
+        if (generation !== this.processGeneration) return
+        startup.cancel(new Error('Engine exited during startup'))
         this.onProcessExit(reason, code)
       })
 
-      await this.waitForApi()
+      await startup.waitForApi(this.api!, API_READY_TIMEOUT_MS)
 
       try {
-        const info = await this.api!.getVersion()
+        const info = await startup.request(signal => this.api!.getVersion(signal))
         this._engineVersion = info.version
       } catch { /* non-critical */ }
 
-      if (profile.selectedProxy) {
+      startup.check()
+      const target = profile.selectedProxy
+      if (target) {
         try {
-          await this.api!.selectProxy(getSelectGroupName(), profile.selectedProxy)
+          await startup.request(signal => this.api!.selectProxy(getSelectGroupName(), target, signal))
         } catch (error) {
+          startup.check()
           if (!allowUnavailableSelection) throw error
           // A persisted manual target can disappear after a subscription refresh.
           // Fall back only with positive API evidence, never on a transport error
           // or a failed selection of a target which still exists.
-          const group = await this.api!.getProxyGroup(getSelectGroupName()).catch(() => null)
-          if (!group || !Array.isArray(group.all) || group.all.includes(profile.selectedProxy) ||
+          const group = await startup.request(signal => this.api!.getProxyGroup(getSelectGroupName(), signal)).catch(() => null)
+          startup.check()
+          if (!group || !Array.isArray(group.all) || group.all.includes(target) ||
               !group.all.includes('SLAVE-AUTO')) throw error
-          await this.api!.selectProxy(getSelectGroupName(), 'SLAVE-AUTO')
+          await startup.request(signal => this.api!.selectProxy(getSelectGroupName(), 'SLAVE-AUTO', signal))
           // start() owns this RuntimeManager snapshot. Record what Mihomo
           // actually accepted so later refresh/rollback decisions use the
           // applied profile rather than the unavailable persisted target.
@@ -115,7 +172,9 @@ export class MihomoEngine implements VPNEngine {
         }
       }
 
+      startup.check()
       this.healthMonitor!.configure({
+        tunEnabled: profile.generatorSettings.tunEnabled,
         mixedPort: profile.generatorSettings.mixedPort,
         ...(this.initConfig!.tunHooks !== undefined ? { tunHooks: this.initConfig!.tunHooks } : {}),
       })
@@ -125,9 +184,12 @@ export class MihomoEngine implements VPNEngine {
       this.fsm.transition('running')
       this.events.emit('stateChanged', { state: 'running' })
     } catch (err) {
+      if (this.startup !== startup) throw err
       this.healthMonitor?.stop()
       this.trafficMonitor?.stop()
       await this.processManager.kill('intentional').catch(() => undefined)
+      await this.stopFinalMaskSidecars().catch(() => undefined)
+      if (this.startup !== startup) throw err
       this.fsm.tryTransition('error', String(err))
       this.events.emit('stateChanged', { state: this.fsm.state })
       throw err
@@ -135,6 +197,16 @@ export class MihomoEngine implements VPNEngine {
   }
 
   async stop(reason: StopReason = 'intentional'): Promise<void> {
+    this.shutdowns++
+    try {
+      this.cancelStartup('stop')
+      await this.stopProcess(reason)
+    } finally {
+      this.shutdowns--
+    }
+  }
+
+  private async stopProcess(reason: StopReason): Promise<void> {
     if (this.fsm.state === 'idle') return
 
     this.healthMonitor?.stop()
@@ -145,17 +217,20 @@ export class MihomoEngine implements VPNEngine {
     this.processManager.setNextStopReason(reason)
     try {
       await this.processManager.kill(reason)
+      await this.stopFinalMaskSidecars()
     } catch (error) {
       this.fsm.tryTransition('error', 'termination_unconfirmed')
       this.events.emit('stateChanged', { state: this.fsm.state, reason: 'termination_unconfirmed' })
       throw error
     }
 
+    ++this.processGeneration
     this.fsm.tryTransition('idle')
     this.events.emit('stateChanged', { state: 'idle' })
   }
 
   async restart(reason: StopReason): Promise<void> {
+    const revision = this.cancellationRevision
     const profile = this.currentProfile
     if (!profile) throw new Error('No profile to restart with')
 
@@ -172,9 +247,10 @@ export class MihomoEngine implements VPNEngine {
       this.fsm.transition('idle', 'restart')
       this.events.emit('stateChanged', { state: 'idle' })
     } else if (state !== 'idle') {
-      await this.stop(reason)
+      await this.stopProcess(reason)
     }
 
+    if (revision !== this.cancellationRevision) throw new StartupCancelled()
     await this.start(profile, reason !== 'config_reload')
   }
 
@@ -248,21 +324,26 @@ export class MihomoEngine implements VPNEngine {
           break
         }
 
-        case 'full_restart':
+        case 'full_restart': {
+          const revision = this.cancellationRevision
           this.currentProfile = profile
           try {
             await this.restart('config_reload')
           } catch (error) {
+            if (revision !== this.cancellationRevision) throw new StartupCancelled()
             try {
-              await this.stop('config_reload')
+              await this.stopProcess('config_reload')
+              if (revision !== this.cancellationRevision) throw new StartupCancelled()
               await this.start(previousProfile, false)
-            } catch {
+            } catch (recoveryError) {
+              if (recoveryError instanceof StartupCancelled) throw recoveryError
               await this.failRecovery()
               throw new Error('Profile update and restart recovery failed')
             }
             throw error
           }
           break
+        }
       }
       this.currentProfile = profile
     } catch (error) {
@@ -306,6 +387,7 @@ export class MihomoEngine implements VPNEngine {
     this.fsm.tryTransition('stopping', 'rollback_failed')
     try {
       await this.processManager.kill('intentional')
+      await this.stopFinalMaskSidecars()
     } finally {
       this.fsm.tryTransition('error', 'rollback_failed')
       this.events.emit('stateChanged', { state: this.fsm.state })
@@ -325,13 +407,21 @@ export class MihomoEngine implements VPNEngine {
   }
 
   async dispose(): Promise<void> {
-    this.healthMonitor?.stop()
-    this.trafficMonitor?.stop()
-    await this.processManager.kill('intentional').catch(() => undefined)
-    this.events.removeAll()
-    this.fsm.forceReset()
-    this._engineVersion = null
-    this.currentProfile = null
+    this.shutdowns++
+    try {
+      this.cancelStartup('stop')
+      this.healthMonitor?.stop()
+      this.trafficMonitor?.stop()
+      await this.processManager.kill('intentional').catch(() => undefined)
+      await this.stopFinalMaskSidecars()
+      ++this.processGeneration
+      this.events.removeAll()
+      this.fsm.forceReset()
+      this._engineVersion = null
+      this.currentProfile = null
+    } finally {
+      this.shutdowns--
+    }
   }
 
   private configPath(): string {
@@ -437,6 +527,7 @@ export class MihomoEngine implements VPNEngine {
       console.log(`[MihomoEngine] geosite categories available: ${availableGeoSites.length}`)
     }
 
+    const mldsa65Sanitized: Array<{ name: string; length: number }> = []
     const yaml = generateMihomoConfig({
       subscriptionYaml: profile.subscriptionYaml,
       ...(profile.selectedProxy !== undefined ? { selectedProxy: profile.selectedProxy } : {}),
@@ -444,26 +535,24 @@ export class MihomoEngine implements VPNEngine {
       settings: profile.generatorSettings,
       apiPort: this.initConfig!.apiPort,
       apiSecret: this.initConfig!.apiSecret,
+      finalMaskProxies: this.finalMaskProxies,
+      ...(this.initConfig!.xraySidecarBinaryPath ? { xraySidecarProcessPath: this.initConfig!.xraySidecarBinaryPath } : {}),
       ...(profile.dnsProfile !== undefined ? { dnsProfile: profile.dnsProfile } : {}),
       ...(profile.routingPolicy !== undefined ? { routingPolicy: profile.routingPolicy } : {}),
       ...(this.initConfig!.rulesDir ? { rulesDir: this.initConfig!.rulesDir } : {}),
       ...(availableGeoSites.length > 0 ? { availableGeoSites } : {}),
       ...(profile.utlsFingerprint !== undefined ? { utlsFingerprint: profile.utlsFingerprint } : {}),
+      ...(profile.nodeFingerprints ? { nodeFingerprints: profile.nodeFingerprints } : {}),
+      onMldsa65Sanitized: (nodes) => { mldsa65Sanitized.push(...nodes) },
     })
     await fs.writeFile(this.configPath(), yaml, 'utf-8')
+    if (mldsa65Sanitized.length > 0) {
+      this.events.emit('mldsa65Sanitized', { nodes: mldsa65Sanitized })
+    }
 
     // Do not log config contents: subscription credentials and proxy identities
     // can be present even when the API secret itself is obfuscated.
     console.log(`[MihomoEngine] config written to: ${this.configPath()}`)
-  }
-
-  private async waitForApi(): Promise<void> {
-    const deadline = Date.now() + API_READY_TIMEOUT_MS
-    while (Date.now() < deadline) {
-      if (await this.api!.isAlive()) return
-      await sleep(API_POLL_INTERVAL_MS)
-    }
-    throw new Error('Mihomo API did not become ready within timeout')
   }
 
   private onProcessExit(reason: StopReason, code: number | null): void {
@@ -479,6 +568,7 @@ export class MihomoEngine implements VPNEngine {
     // Unexpected exit — clean up monitors and transition to crashed
     this.healthMonitor?.stop()
     this.trafficMonitor?.stop()
+    void this.stopFinalMaskSidecars().catch(() => undefined)
 
     if (this.fsm.tryTransition('crashed', reason)) {
       this.events.emit('stateChanged', { state: 'crashed' })
@@ -501,11 +591,75 @@ export class MihomoEngine implements VPNEngine {
     if (next.selectedProxy && connectionProfilesEqual({ ...prev, selectedProxy: next.selectedProxy }, next)) {
       return 'hot'
     }
+    if (this.finalMaskSidecars.length > 0 || (this.initConfig?.xraySidecarBinaryPath &&
+        parseProxiesFromYaml(next.subscriptionYaml).some(proxy => XRAY_FINALMASK_OUTBOUND in proxy.extra))) {
+      return 'full_restart'
+    }
 
     return 'reconnect'
+  }
+
+  private async startFinalMaskSidecars(profile: ConnectionProfile, startup: Startup): Promise<void> {
+    const binaryPath = this.initConfig?.xraySidecarBinaryPath
+    if (!binaryPath) return
+    for (const proxy of parseProxiesFromYaml(profile.subscriptionYaml)) {
+      const outbound = proxy.extra[XRAY_FINALMASK_OUTBOUND]
+      if (!outbound || typeof outbound !== 'object' || Array.isArray(outbound)) continue
+      const listener = { port: await allocateLoopbackPort(), username: 'slave',
+        password: randomBytes(24).toString('base64url') }
+      startup.check()
+      const { xrayConfig, mihomoProxy } = buildXrayFinalMaskSidecar({
+        name: proxy.name, server: proxy.server, port: proxy.port,
+        userId: String(proxy.extra.uuid ?? ''), transport: 'tcp',
+        outbound: outbound as Record<string, unknown>,
+      }, listener)
+      const child = new FinalMaskSidecarProcess()
+      // Keep ownership even if a partial start cannot confirm its own cleanup.
+      this.finalMaskSidecars.push(child)
+      await child.start(binaryPath, xrayConfig, listener)
+      startup.check()
+      this.finalMaskProxies.set(proxy.name, { ...mihomoProxy, name: proxy.name, type: 'socks5' })
+    }
+  }
+
+  private stopFinalMaskSidecars(): Promise<void> {
+    if (this.sidecarDrain) return this.sidecarDrain
+    const drain = this.drainFinalMaskSidecars().finally(() => {
+      if (this.sidecarDrain === drain) this.sidecarDrain = null
+    })
+    this.sidecarDrain = drain
+    return drain
+  }
+
+  private async drainFinalMaskSidecars(): Promise<void> {
+    // startOwned reports the acquisition error. Shutdown must still join and
+    // terminate every acquired child before another generation can start.
+    if (this.sidecarStart) await this.sidecarStart.catch(() => undefined)
+    const children = [...this.finalMaskSidecars]
+    this.finalMaskProxies.clear()
+    const results = await Promise.allSettled(children.map(async child => {
+      await child.stop()
+      const index = this.finalMaskSidecars.indexOf(child)
+      if (index >= 0) this.finalMaskSidecars.splice(index, 1)
+    }))
+    for (const result of results) if (result.status === 'rejected') throw result.reason
   }
 
   private requireInitialized(): void {
     if (!this.initConfig || !this.api) throw new Error('MihomoEngine not initialized — call initialize() first')
   }
+}
+
+function allocateLoopbackPort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = createServer()
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address()
+      server.close(error => {
+        if (error || !address || typeof address === 'string') reject(error ?? new Error('No loopback port'))
+        else resolve(address.port)
+      })
+    })
+  })
 }

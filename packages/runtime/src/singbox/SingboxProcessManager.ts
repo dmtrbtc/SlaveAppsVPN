@@ -25,6 +25,7 @@ export class SingboxProcessManager {
   private process: ChildProcess | null = null
   private readonly watcher = new ProcessWatcher()
   private config: ProcessManagerConfig | null = null
+  private termination: { proc: ChildProcess; promise: Promise<void> } | null = null
 
   constructor(private readonly events: EngineEventBus) {}
 
@@ -81,26 +82,38 @@ export class SingboxProcessManager {
   }
 
   async kill(reason: StopReason = 'intentional'): Promise<void> {
-    if (!this.process) return
+    const proc = this.process
+    if (!proc) return
+    if (this.termination?.proc === proc) return this.termination.promise
 
     this.watcher.setNextStopReason(reason)
-
-    return new Promise((resolve) => {
-      const proc = this.process!
-
-      const timeout = setTimeout(() => {
-        proc.kill('SIGKILL')
-        resolve()
-      }, 5_000)
-
-      proc.once('exit', () => {
+    const pending = new Promise<void>((resolve, reject) => {
+      let timeout: ReturnType<typeof setTimeout>
+      const cleanup = () => {
         clearTimeout(timeout)
-        this.process = null
+        proc.off('exit', onExit)
+      }
+      const fail = (error: unknown) => { cleanup(); reject(error) }
+      const onExit = () => {
+        cleanup()
+        if (this.process === proc) this.process = null
         resolve()
-      })
-
-      proc.kill('SIGTERM')
+      }
+      proc.once('exit', onExit)
+      timeout = setTimeout(() => {
+        // A signal is not proof of process exit. Retain the handle on failure.
+        timeout = setTimeout(() => {
+          fail(new Error('Sing-box process exit not confirmed after termination'))
+        }, 5_000)
+        try { proc.kill('SIGKILL') } catch (error) { fail(error) }
+      }, 5_000)
+      try { proc.kill('SIGTERM') } catch (error) { fail(error) }
     })
+    const promise = pending.finally(() => {
+      if (this.termination?.proc === proc) this.termination = null
+    })
+    this.termination = { proc, promise }
+    return promise
   }
 
   isRunning(): boolean {

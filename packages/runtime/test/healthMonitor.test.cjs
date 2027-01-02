@@ -82,3 +82,47 @@ test('connectivity check accepts an independent fallback endpoint', async t => {
   assert.equal(monitor.getHealth().dnsOk, true)
   assert.equal(requests.length, 2)
 })
+
+for (const [name, Engine] of [
+  ['mihomo', require('../dist/mihomo/MihomoEngine').MihomoEngine],
+  ['singbox', require('../dist/engine/SingboxEngine').SingboxEngine],
+]) {
+  test(name + ' passes explicit TUN mode to health checks on each start', async t => {
+    t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] })
+    const engine = new Engine()
+    let probes = 0
+    let apiChecks = 0
+    await engine.initialize({ workingDir: 'fixture', binaryPath: 'fixture', apiPort: 1, apiSecret: '',
+      tunHooks: { checkTunAvailability: async () => { probes++; return false } } })
+    engine.writeConfig = async () => {}
+    engine.startFinalMaskSidecars = async () => {}
+    engine.processManager.spawn = async () => {}
+    engine.processManager.kill = async () => {}
+    engine.processManager.isRunning = () => true
+    engine.api.isAlive = async () => { apiChecks++; return true }
+    engine.api.getVersion = async () => ({ version: 'test' })
+    engine.trafficMonitor.start = () => {}
+    engine.healthMonitor.checkConnectivity = async () => true
+    for (const enabled of [true, false, true]) {
+      const previous = probes
+      const previousApi = apiChecks
+      await engine.start({ subscriptionYaml: 'proxies: []', vpnMode: 'blocked',
+        generatorSettings: { mixedPort: 7890, tunEnabled: enabled } })
+      await new Promise(setImmediate)
+      assert.equal(engine.getHealth().tunAvailable, enabled ? false : null)
+      assert.equal(probes - previous, enabled ? 1 : 0)
+      assert.ok(apiChecks - previousApi >= 2)
+      await engine.stop()
+    }
+  })
+}
+
+test('enabled TUN cannot report presence without a hook or after hook failure', async () => {
+  for (const tunHooks of [undefined, { checkTunAvailability: async () => { throw Error('unavailable') } }]) {
+    const monitor = new HealthMonitor(() => true, { isAlive: async () => true }, { emit() {} }, 30000)
+    monitor.configure({ mixedPort: 7890, tunEnabled: true, tunHooks })
+    monitor.checkConnectivity = async () => true
+    await monitor.runChecks()
+    assert.equal(monitor.getHealth().tunAvailable, false)
+  }
+})

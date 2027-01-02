@@ -13,15 +13,31 @@ const DEFAULT_SETTINGS = createDefaultSettings({
     : {}),
 })
 
-let instance: SettingsStore | null = null
-let initializing: Promise<SettingsStore> | null = null
+// SettingsStore.patch publishes in memory synchronously before awaiting disk.
+// Count even same-name writes so a stale rollback cannot undo a new choice.
+class WindowsSettingsStore extends SettingsStore {
+  selectionWriteVersion = 0
+
+  override patch(data: Parameters<SettingsStore['patch']>[0]) {
+    if (data.selectedProxy !== undefined) this.selectionWriteVersion++
+    return super.patch(data)
+  }
+
+  override reset() {
+    this.selectionWriteVersion++
+    return super.reset()
+  }
+}
+
+let instance: WindowsSettingsStore | null = null
+let initializing: Promise<WindowsSettingsStore> | null = null
 
 /** Load once during app.whenReady(), before IPC handlers or updater consumers. */
 export async function initSettingsStore(): Promise<SettingsStore> {
   if (instance) return instance
   if (!initializing) {
     const filePath = join(app.getPath('userData'), 'settings.json')
-    const next = new SettingsStore(
+    const next = new WindowsSettingsStore(
       new JsonFileStorageAdapter(filePath, SETTINGS_STORAGE_KEY),
       DEFAULT_SETTINGS
     )
@@ -33,7 +49,7 @@ export async function initSettingsStore(): Promise<SettingsStore> {
   return initializing
 }
 
-export function getSettingsStore(): SettingsStore {
+export function getSettingsStore(): WindowsSettingsStore {
   if (!instance) {
     throw new Error(
       'SettingsStore is not initialized — call initSettingsStore() after app.whenReady()'

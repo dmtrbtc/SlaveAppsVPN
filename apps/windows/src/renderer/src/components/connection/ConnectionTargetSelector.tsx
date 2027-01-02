@@ -91,8 +91,11 @@ export function ConnectionTargetSelector() {
     return resolveNodeLatency(score?.latencyMs, proxyList.find(p => p.name === name)?.latencyMs)
   }
 
-  // The real leaf carrying traffic while in Auto (SLAVE-SELECT → SLAVE-AUTO → node).
+  // Android reports a leaf. Desktop reports advice until the user picks a node.
   const autoLeaf = IS_MOBILE ? activeProxy : (currentBest ?? null)
+  const manualTarget = autoLeaf ?? proxyList[0]?.name
+  const desktopAction = !autoActive ? 'Включить рекомендации'
+    : manualTarget ? `Выбрать ${manualTarget}` : 'Нет серверов'
   const autoLeafLatency = autoLeaf ? getNodeLatency(autoLeaf) : undefined
   const autoLeafFlag = autoLeaf ? countryFlagEmoji(proxyList.find(p => p.name === autoLeaf)?.countryCode) : ''
 
@@ -100,10 +103,11 @@ export function ConnectionTargetSelector() {
     if (switchingTarget) return
     setSwitchingTarget(name)
     try {
-      await setProxy(name)
+      const result = await setProxy(name)
+      if (result === 'superseded') return
       notify({
         type: 'success',
-        title: isConnected ? 'Сервер переключён' : 'Сервер выбран',
+        title: result === 'applied' || (IS_MOBILE && isConnected) ? 'Сервер переключён' : 'Сервер выбран',
         message: name,
       })
     } catch (error) {
@@ -120,18 +124,19 @@ export function ConnectionTargetSelector() {
   const toggleAuto = async (): Promise<void> => {
     if (switchingTarget) return
     if (autoActive) {
-      const target = autoLeaf ?? proxyList[0]?.name
-      if (target) await chooseNode(target)
+      if (manualTarget) await chooseNode(manualTarget)
       return
     }
     setSwitchingTarget(AUTO_GROUP)
     try {
       await selectAuto()
-      notify({ type: 'success', title: 'Автовыбор включён', message: 'Приложение выберет лучший доступный узел' })
+      notify(IS_MOBILE
+        ? { type: 'success', title: 'Автовыбор включён', message: 'Приложение выберет лучший доступный узел' }
+        : { type: 'success', title: 'Рекомендации включены', message: 'Для переключения выберите сервер вручную' })
     } catch (error) {
       notify({
         type: 'error',
-        title: 'Не удалось включить автовыбор',
+        title: IS_MOBILE ? 'Не удалось включить автовыбор' : 'Не удалось включить рекомендации',
         message: error instanceof Error ? error.message : String(error),
       })
     } finally {
@@ -150,25 +155,28 @@ export function ConnectionTargetSelector() {
           onClick={() => void toggleAuto()}
           disabled={switchingTarget !== null}
           className={cn(
-            'flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium transition-all duration-150',
+            'flex min-w-0 items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium transition-all duration-150',
             autoActive
               ? 'bg-accent/15 text-accent border border-accent/20'
               : 'bg-bg-secondary text-text-muted hover:text-text-secondary border border-transparent'
           )}
-          title={autoActive ? 'Авто-выбор быстрейшего узла (нажмите для ручного)' : 'Включить авто-выбор быстрейшего узла'}
+          title={IS_MOBILE
+            ? (autoActive ? 'Авто-выбор быстрейшего узла (нажмите для ручного)' : 'Включить авто-выбор быстрейшего узла')
+            : desktopAction}
         >
           {switchingTarget === AUTO_GROUP
             ? <LoaderCircle className="h-3 w-3 animate-spin" />
             : <Bot className="h-3 w-3" />}
-          {autoActive ? 'Автовыбор включён' : 'Включить автовыбор'}
+          {IS_MOBILE
+            ? (autoActive ? 'Автовыбор включён' : 'Включить автовыбор')
+            : <span className="truncate">{desktopAction}</span>}
         </button>
       </div>
 
-      {/* Auto leaf readout — «Авто → Slave-NL (12ms)» */}
       {autoActive && (
         <div className="flex items-center gap-1.5 shrink-0 rounded-md bg-accent/5 border border-accent/15 px-2 py-1">
           <Bot className="h-3 w-3 text-accent shrink-0" />
-          <span className="text-[10px] text-text-muted">Авто →</span>
+          <span className="text-[10px] text-text-muted">{IS_MOBILE ? 'Авто →' : 'Рекомендация'}</span>
           {autoLeaf ? (
             <>
               <span className="text-sm leading-none">{autoLeafFlag || '🌐'}</span>
@@ -176,7 +184,7 @@ export function ConnectionTargetSelector() {
               <span className="ml-auto"><LatencyBadge ms={autoLeafLatency} unstable={autoLeaf ? isUnstable(autoLeaf) : false} /></span>
             </>
           ) : (
-            <span className="text-[11px] text-text-muted italic">{isConnected ? 'определяется…' : 'подключитесь'}</span>
+            <span className="text-[11px] text-text-muted italic">{IS_MOBILE ? (isConnected ? 'определяется…' : 'подключитесь') : 'Нет рекомендации'}</span>
           )}
         </div>
       )}
@@ -191,9 +199,10 @@ export function ConnectionTargetSelector() {
         ) : (
           proxyList.map((proxy, i) => {
             const latency = getNodeLatency(proxy.name)
-            const isSelected = !autoActive && (selectedProxy === proxy.name || (!selectedProxy && i === 0))
-            // While auto, highlight the leaf actually in use.
-            const isAutoSelected = autoActive && (autoLeaf === proxy.name || currentBest === proxy.name)
+            const isSelected = IS_MOBILE
+              ? !autoActive && (selectedProxy === proxy.name || (!selectedProxy && i === 0))
+              : selectedProxy === proxy.name
+            const isAutoSelected = IS_MOBILE && autoActive && activeProxy === proxy.name
             const isActuallyActive = isConnected && activeProxy === proxy.name
             const active = isSelected || isAutoSelected || isActuallyActive
             const flag = countryFlagEmoji(proxy.countryCode)
@@ -226,7 +235,7 @@ export function ConnectionTargetSelector() {
                 {isAutoSelected && (
                   <Bot className="h-3 w-3 text-accent shrink-0" />
                 )}
-                {isSelected && !autoActive && (
+                {isSelected && (
                   <span className="flex items-center gap-0.5 text-[9px] text-accent shrink-0">
                     <Check className="h-2.5 w-2.5" /> выбран
                   </span>

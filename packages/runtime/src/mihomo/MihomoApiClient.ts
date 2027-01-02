@@ -54,8 +54,8 @@ export class MihomoApiClient {
     this.authHeader = secret ? { Authorization: `Bearer ${secret}` } : {}
   }
 
-  async getVersion(): Promise<MihomoVersionInfo> {
-    return this.get<MihomoVersionInfo>('/version')
+  async getVersion(signal?: AbortSignal): Promise<MihomoVersionInfo> {
+    return this.request<MihomoVersionInfo>('GET', '/version', undefined, signal)
   }
 
   async getConnections(): Promise<MihomoConnectionsInfo> {
@@ -82,12 +82,12 @@ export class MihomoApiClient {
     await this.delete(`/connections/${encodeURIComponent(id)}`)
   }
 
-  async selectProxy(groupName: string, proxyName: string): Promise<void> {
-    await this.put(`/proxies/${encodeURIComponent(groupName)}`, { name: proxyName })
+  async selectProxy(groupName: string, proxyName: string, signal?: AbortSignal, requireSuccess = false): Promise<void> {
+    await this.request<void>('PUT', `/proxies/${encodeURIComponent(groupName)}`, { name: proxyName }, signal, requireSuccess)
   }
 
-  async getProxyGroup(groupName: string): Promise<{ all: string[] }> {
-    return this.get<{ all: string[] }>(`/proxies/${encodeURIComponent(groupName)}`)
+  async getProxyGroup(groupName: string, signal?: AbortSignal, requireSuccess = false): Promise<{ all: string[]; now?: string }> {
+    return this.request<{ all: string[]; now?: string }>('GET', `/proxies/${encodeURIComponent(groupName)}`, undefined, signal, requireSuccess)
   }
 
   // GET /proxies/{tag}/delay?timeout={ms}&url={testUrl}
@@ -102,9 +102,9 @@ export class MihomoApiClient {
     }
   }
 
-  async isAlive(): Promise<boolean> {
+  async isAlive(signal?: AbortSignal): Promise<boolean> {
     try {
-      await this.getVersion()
+      await this.getVersion(signal)
       return true
     } catch {
       return false
@@ -176,7 +176,7 @@ export class MihomoApiClient {
     return this.request<T>('DELETE', path)
   }
 
-  private request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  private request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal, requireSuccess = false): Promise<T> {
     return new Promise((resolve, reject) => {
       const payload = body ? JSON.stringify(body) : undefined
 
@@ -185,6 +185,7 @@ export class MihomoApiClient {
         port: this.port,
         path,
         method,
+        ...(signal ? { signal } : {}),
         headers: {
           ...this.authHeader,
           'Content-Type': 'application/json',
@@ -197,7 +198,12 @@ export class MihomoApiClient {
         res.on('data', (chunk: Buffer) => chunks.push(chunk))
         res.on('end', () => {
           const text = Buffer.concat(chunks).toString()
-          if ((res.statusCode ?? 0) >= 400) {
+          const status = res.statusCode ?? 0
+          if (requireSuccess && (status < 200 || status >= 300)) {
+            reject(new Error('Controller readback failed'))
+            return
+          }
+          if (status >= 400) {
             reject(new Error(`Mihomo API error ${res.statusCode ?? 0}: ${text}`))
             return
           }

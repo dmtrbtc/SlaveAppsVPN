@@ -172,12 +172,13 @@ export type CabinetSetAutopayResult = IpcResult<void>
 // ─── VPN ─────────────────────────────────────────────────────────────────────
 
 export interface VpnSetModePayload {
+  requestId?: string
   mode: VPNMode
 }
 
 export type VpnConnectResult = IpcResult<void>
 export type VpnDisconnectResult = IpcResult<void>
-export type VpnGetStatusResult = IpcResult<VPNStatus>
+export type VpnGetStatusResult = IpcResult<WindowsVpnStatus>
 
 // ─── Subscription ─────────────────────────────────────────────────────────────
 
@@ -249,6 +250,7 @@ export interface AppSettings {
   // remote servers. "randomized" rotates the Client Hello on every
   // handshake — anti-DPI baseline since ТСПУ behavioural filtering (2026).
   utlsFingerprint: UtlsFingerprintName
+  nodeFingerprints?: Record<string, string>
 }
 
 export type UtlsFingerprintName =
@@ -366,7 +368,7 @@ export interface VpnHealthPayload {
   connectivityOk: boolean
   dnsOk: boolean
   trafficActive: boolean
-  tunAvailable: boolean
+  tunAvailable: boolean | null
   checkedAt: number
 }
 
@@ -394,6 +396,7 @@ export type RuntimeEventKind =
   | 'sleep.suspend'
   | 'sleep.resume'
   | 'proxy.reality_error'
+  | 'proxy.mldsa65_sanitized'
   | 'proxy.flow_error'
   | 'proxy.tls_error'
   | 'proxy.dns_error'
@@ -459,6 +462,8 @@ export interface NodePreview {
   protocol: string
   transport: string
   security: string
+  /** Non-blocking import-time notices (e.g. damaged REALITY pqv key). */
+  warnings?: string[]
 }
 
 export interface ConfigSourceValidateResult {
@@ -486,9 +491,9 @@ export interface ServerLatencyPayload {
   proxyName: string            // matches Server.name / ProxyEntry.name
   latencyMs: number | null     // null = failed
   success: boolean
-  score: number                // 0-100 health score
-  consecutiveFailures: number  // failing probes in a row (0 on success)
-  quarantinedUntil: number | null // epoch ms; non-null while the node is quarantined
+  score?: number               // 0-100 health score, when available
+  consecutiveFailures?: number // real health telemetry, omitted when unavailable
+  quarantinedUntil?: number | null // real health telemetry, omitted when unavailable
 }
 
 // ─── Connectivity snapshot ───────────────────────────────────────────────────
@@ -497,7 +502,7 @@ export interface VPNConnectivityInfo {
   engineState: string          // RuntimeState: idle|starting|running|stopping|crashed|error
   processAlive: boolean
   apiResponding: boolean
-  tunAvailable: boolean
+  tunAvailable: boolean | null
   connectivityOk: boolean
   dnsOk: boolean
   trafficActive: boolean
@@ -608,7 +613,21 @@ export interface ProxyEntry {
   group?: string      // which group this belongs to
 }
 
-export type VpnSetProxyResult = IpcResult<void>
+// Windows publishes a committed target separately from the observed leaf.
+export type SelectionSnapshot = { sequence: number; target: string | null; unconfirmed?: true }
+// The service owns admission order. UUIDs correlate attempts only.
+export type ModeAuthority = { source: string; epoch: number; revision: number; requestId?: string }
+export type ModeReceipt =
+  | { requestId: string; outcome: 'MODE_BUSY' }
+  | { requestId: string; outcome: 'saved' | 'MODE_NOT_SAVED' | 'failed'; authority: ModeAuthority }
+export type WindowsVpnStatus = VPNStatus & {
+  selection?: SelectionSnapshot
+  modeRequestId?: string
+  modeAuthority?: ModeAuthority
+  // Refusals scoped to this admission. Absence provides no evidence of acceptance.
+  modeBusyRequests?: string[]
+}
+export type VpnSetProxyResult = IpcResult<void | WindowsVpnStatus>
 export type VpnGetProxyListResult = IpcResult<ProxyEntry[]>
 
 // ─── Active connections (Mihomo /connections) ────────────────────────────────
@@ -1052,7 +1071,7 @@ export interface SlaveVPNBridge {
     connect: () => Promise<VpnConnectResult>
     disconnect: () => Promise<VpnDisconnectResult>
     getStatus: () => Promise<VpnGetStatusResult>
-    setMode: (payload: VpnSetModePayload) => Promise<IpcResult<void>>
+    setMode: (payload: VpnSetModePayload) => Promise<IpcResult<void> & { modeReceipt?: ModeReceipt }>
     getConnectivity: () => Promise<VpnGetConnectivityResult>
     setProxy: (payload: VpnSetProxyPayload) => Promise<VpnSetProxyResult>
     getProxyList: () => Promise<VpnGetProxyListResult>
@@ -1201,6 +1220,7 @@ export interface SlaveVPNBridge {
     onUpdateProgress: (callback: (payload: UpdateProgressPayload) => void) => () => void
     onNotification: (callback: (payload: NotificationPayload) => void) => () => void
     onServerLatency: (callback: (payload: ServerLatencyPayload) => void) => () => void
+    onServerProbeNetworkChanged?: (callback: () => void) => () => void
     onBalancerState: (callback: (state: BalancerState) => void) => () => void
     onProxyChanged: (callback: (proxyName: string) => void) => () => void
     onSubscriptionsChanged: (callback: (entries: SubscriptionEntry[]) => void) => () => void

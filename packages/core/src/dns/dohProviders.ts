@@ -10,6 +10,7 @@ export interface DohProvider {
   label: string
   /** DoH endpoint. Empty for the "custom" entry until the user fills `customUrl`. */
   doh: string
+  alternateDoh?: string
 }
 
 // Endpoints are IP-LITERAL DoH URLs (https://1.1.1.1/… not https://dns.cloudflare.com/…)
@@ -27,13 +28,13 @@ export interface DohProvider {
 // falls back to Cloudflare for an unknown id, so installs that persisted
 // {id:'adguard'} self-heal.
 export const DOH_PROVIDERS: DohProvider[] = [
-  { id: 'cloudflare',     label: 'Cloudflare',          doh: 'https://1.1.1.1/dns-query' },
-  { id: 'google',         label: 'Google',              doh: 'https://8.8.8.8/dns-query' },
-  { id: 'quad9',          label: 'Quad9',               doh: 'https://9.9.9.9/dns-query' },
+  { id: 'cloudflare',     label: 'Cloudflare',          doh: 'https://1.1.1.1/dns-query', alternateDoh: 'https://1.0.0.1/dns-query' },
+  { id: 'google',         label: 'Google',              doh: 'https://8.8.8.8/dns-query', alternateDoh: 'https://8.8.4.4/dns-query' },
+  { id: 'quad9',          label: 'Quad9',               doh: 'https://9.9.9.9/dns-query', alternateDoh: 'https://149.112.112.112/dns-query' },
   // Reserves on different anycast IPs — switch here if the primary is throttled on a
   // given ISP (same operator, alternate IP that may route better past the block).
-  { id: 'cloudflare-alt', label: 'Cloudflare (резерв)', doh: 'https://1.0.0.1/dns-query' },
-  { id: 'quad9-alt',      label: 'Quad9 (резерв)',      doh: 'https://149.112.112.112/dns-query' },
+  { id: 'cloudflare-alt', label: 'Cloudflare (резерв)', doh: 'https://1.0.0.1/dns-query', alternateDoh: 'https://1.1.1.1/dns-query' },
+  { id: 'quad9-alt',      label: 'Quad9 (резерв)',      doh: 'https://149.112.112.112/dns-query', alternateDoh: 'https://9.9.9.9/dns-query' },
 ]
 
 export interface DohProviderSetting {

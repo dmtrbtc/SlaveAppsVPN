@@ -207,7 +207,7 @@ function buildProxySubmenu(): MenuItemConstructorOptions[] {
   const items: MenuItemConstructorOptions[] = []
 
   items.push({
-    label: 'Автовыбор (балансировщик)',
+    label: 'Рекомендации балансировщика',
     type: 'radio',
     checked: state.balancerEnabled,
     click: () => {

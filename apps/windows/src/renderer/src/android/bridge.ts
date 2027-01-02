@@ -1,5 +1,5 @@
 import type { VPNMode, VPNStatus, TrafficStats, Server } from '@slave-vpn/shared'
-import type { VpnSetProxyPayload, RuntimeEvent } from '@shared/ipc/types'
+import type { VpnSetProxyPayload, RuntimeEvent, ServerLatencyPayload } from '@shared/ipc/types'
 import { INITIAL_VPN_STATUS, EMPTY_TRAFFIC_STATS } from '@slave-vpn/shared'
 import {
   listSubscriptions,
@@ -13,6 +13,7 @@ import {
 } from './subscription-store'
 import { buildAggregatedYaml, buildAggregatedProxies } from './adapters/subscriptions'
 import { probeMihomoNodeLatency } from './node-latency'
+import { resolveNodeLatency } from '../lib/node-latency'
 import { ANDROID_AUTO_GROUP, resolveAvailableAndroidSelection } from './selected-proxy'
 import { listAndroidServers, invalidateServerCache } from './servers'
 import { detectClipboardLink } from './clipboard-detect'
@@ -43,6 +44,7 @@ import {
 import { createAndroidDataAdapters, type AndroidDataAdapters } from './adapters'
 import { getCachedGeoSiteCategories, prefetchAndroidGeoSiteCategories } from './geosite-categories'
 import { getSlaveVpnPlugin } from './slave-vpn-plugin'
+import { isAppVisible } from './app-visibility'
 
 // Build the RoutingScenarioInfo[] the renderer expects from core scenario
 // metadata + the currently enabled set (persisted in AppSettings.enabledScenarios).
@@ -71,12 +73,13 @@ interface NativeSlaveVpn {
   reconnectCached(): Promise<{ restored: boolean }>
   listApps(): Promise<{ apps: { packageName: string; label: string; system: boolean; icon?: string }[] }>
   disconnect(): Promise<void>
-  getStatus(): Promise<{ status: { state?: string; mode?: string; protocol?: string; lastError?: string | null; activeProxy?: string | null } }>
+  getStatus(): Promise<{ status: { state?: string; mode?: string; protocol?: string; lastError?: string | null; activeProxy?: string | null; embeddedFinalMask?: boolean; networkRecovery?: VPNStatus['networkRecovery'] | null } }>
   getTraffic(): Promise<{ traffic: TrafficStats }>
   getConnections(): Promise<{ snapshot: string }>
   closeConnection(options: { id: string }): Promise<void>
   getRuleProviders(): Promise<{ providers: string }>
   updateRuleProviders(): Promise<{ providers: string }>
+  probeOffline(options: { config: string }): Promise<void>
   testDelay(options: { name: string; url?: string; timeout?: number }): Promise<{ delay: number }>
   setMode(options: { mode: VPNMode }): Promise<void>
   selectProxy(options: { name: string }): Promise<void>
@@ -88,8 +91,16 @@ interface NativeSlaveVpn {
   requestIgnoreBatteryOptimizations(): Promise<void>
   openAlwaysOnVpnSettings(): Promise<void>
   addListener(
+    eventName: 'offlineServerLatency',
+    listener: (result: ServerLatencyPayload) => void,
+  ): Promise<{ remove: () => Promise<void> }>
+  addListener(
+    eventName: 'probeNetworkChanged',
+    listener: () => void,
+  ): Promise<{ remove: () => Promise<void> }>
+  addListener(
     eventName: 'statusChanged',
-    listener: (status: VPNStatus) => void,
+    listener: () => void,
   ): Promise<{ remove: () => Promise<void> }>
   addListener(
     eventName: 'trafficUpdate',
@@ -263,11 +274,9 @@ const SELECTED_PROXY_LS_KEY = 'slave.settings.selectedProxy.v1'
 let connectedSince: number | null = null
 
 // ─── Native lifecycle guard (anti-regression) ───────────────────────────────
-// HARD INVARIANT: the native clashbox/gojni core may be touched ONLY once the
-// VPN is actually connected (the core is loaded by the foreground service on
-// Connect). NO polling / diagnostics / UI side-effect may call a core-touching
-// bridge method before then, otherwise it forces an early `System.loadLibrary`
-// (the rc7 regression class). getStatus/getRuleProviders/updateRuleProviders/
+// Polling must avoid loading gojni before the foreground VPN service starts.
+// The user-triggered server check is an explicit exception. It uses a separate
+// probe without applying a tunnel config. getStatus/getRuleProviders/updateRuleProviders/
 // testDelay are already guarded natively (isRunning) and DON'T load the core;
 // getTraffic + getConnections are NOT — so we gate them here in the renderer.
 //
@@ -298,6 +307,7 @@ async function readNativeStatus(): Promise<VPNStatus> {
       protocol: null,
       connectedAt: connectedSince,
       lastError: status?.lastError ?? null,
+      ...(status?.networkRecovery ? { networkRecovery: status.networkRecovery } : {}),
       // Real exit node read from the mihomo SLAVE-SELECT group (null when idle).
       ...(status?.activeProxy ? { activeProxy: status.activeProxy } : {}),
     }
@@ -375,7 +385,14 @@ async function selectNativeProxy(name: string): Promise<void> {
   // on the next connect and retained by mihomo's store-selected setting.
   // Do not hide a running-core selector error: the UI must not claim that a
   // server is active when Mihomo rejected or failed to apply the selection.
-  await SlaveVpn.selectProxy({ name })
+  try {
+    await SlaveVpn.selectProxy({ name })
+  } catch (error) {
+    if (error instanceof Error && /proxy not (?:exist|exit)\b/i.test(error.message)) {
+      throw new Error('Узел отсутствует в текущей конфигурации VPN. Переподключите VPN после обновления подписки.')
+    }
+    throw error
+  }
   currentSelectedProxy = name
   try { window.localStorage.setItem(SELECTED_PROXY_LS_KEY, name) } catch { /* swallow */ }
 }
@@ -510,6 +527,11 @@ function startRuntimePolling(): void {
     message: 'Поток runtime-событий: опрос ядра каждые 2с (mihomo Alpha без шины событий — fallback)',
   })
   const tick = async (): Promise<void> => {
+    // Skip while the app is backgrounded/screen-off: the WebView keeps running
+    // under the VPN foreground service, and this 2s poll (status + logs + a
+    // full connections snapshot) would otherwise hammer the core around the
+    // clock (battery drain).
+    if (!isAppVisible()) return
     // Status diff → state / error / active-node events.
     try {
       const status = await readNativeStatus()
@@ -650,7 +672,7 @@ function createAndroidEngineAdapter(adapters: AndroidDataAdapters): EngineAdapte
     closeConnection: (id: string) => closeNativeConnection(id),
     probeLatency: async (name: string, testUrl: string, timeoutMs: number) => {
       const { delay } = await SlaveVpn.testDelay({ name, url: testUrl, timeout: timeoutMs })
-      return delay >= 0 ? delay : null
+      return resolveNodeLatency(delay)
     },
     geositeCategories: () => getCachedGeoSiteCategories(adapters.storage),
     onEvent: (handler) => {
@@ -683,6 +705,32 @@ export function installAndroidBridge(): void {
   if (typeof window === 'undefined') return
 
   const dataAdapters = createAndroidDataAdapters()
+  const configProvider = createAndroidEngineConfigProvider({
+    loadProxies: loadAndroidProxiesForCompile,
+    loadState: async () => {
+      await settingsReady
+      const settings = androidSettings()
+      const capability = await SlaveVpn.getStatus().catch(() => null)
+      return {
+        vpnMode: currentMode,
+        ...(currentSelectedProxy ? { selectedProxy: currentSelectedProxy } : {}),
+        utlsFingerprint: currentUtlsFingerprint,
+        ...(settings.nodeFingerprints ? { nodeFingerprints: settings.nodeFingerprints } : {}),
+        embeddedFinalMask: capability?.status.embeddedFinalMask === true,
+        dohProvider: settings.dohProvider ?? { id: 'cloudflare' },
+        dnsPreset: settings.dnsPreset,
+        dnsStrategy: settings.dnsStrategy,
+        customDnsProfile: settings.customDnsProfile,
+        enabledScenarios: settings.enabledScenarios,
+        customRules: settings.customRoutingRules ?? [],
+        ruleLists: getAndroidRuleLists(),
+      }
+    },
+    createApiSecret: createAndroidApiSecret,
+    // Cache-only: connect must never fetch the ~4 MB geosite.dat.
+    loadAvailableGeoSites: () => getCachedGeoSiteCategories(dataAdapters.storage),
+  })
+  const offlineLatencyListeners = new Set<(result: ServerLatencyPayload) => void>()
   const core = createCore(
     {
       ...dataAdapters,
@@ -718,28 +766,7 @@ export function installAndroidBridge(): void {
       },
     },
     {
-      configProvider: createAndroidEngineConfigProvider({
-        loadProxies: loadAndroidProxiesForCompile,
-        loadState: async () => {
-          await settingsReady
-          const settings = androidSettings()
-          return {
-            vpnMode: currentMode,
-            ...(currentSelectedProxy ? { selectedProxy: currentSelectedProxy } : {}),
-            utlsFingerprint: currentUtlsFingerprint,
-            dohProvider: settings.dohProvider ?? { id: 'cloudflare' },
-            dnsPreset: settings.dnsPreset,
-            dnsStrategy: settings.dnsStrategy,
-            customDnsProfile: settings.customDnsProfile,
-            enabledScenarios: settings.enabledScenarios,
-            customRules: settings.customRoutingRules ?? [],
-            ruleLists: getAndroidRuleLists(),
-          }
-        },
-        createApiSecret: createAndroidApiSecret,
-        // Cache-only: connect must never fetch the ~4 MB geosite.dat.
-        loadAvailableGeoSites: () => getCachedGeoSiteCategories(dataAdapters.storage),
-      }),
+      configProvider,
       modeController: {
         setMode: async (mode: VPNMode) => {
           await settingsReady
@@ -924,27 +951,33 @@ export function installAndroidBridge(): void {
 
     events: {
       onVpnStatus: (cb: (s: VPNStatus) => void) => {
-        // The native SlaveVpnService does NOT emit 'statusChanged' events, so a
-        // native addListener would never fire and the UI would stay stuck on
-        // "connecting" — never observing the error state / lastError after a
-        // failed libbox start. Instead we POLL getStatus and push to the store
-        // only when the state or error actually changes (avoids redundant sets).
+        // Poll as a fallback for older native shells and transitions while hidden.
         let lastState: string | null = null
         let lastError: string | null = null
+        let lastNetworkRecovery: VPNStatus['networkRecovery']
         let stopped = false
+        let request = 0
         const tick = async (): Promise<void> => {
-          if (stopped) return
+          if (stopped || !isAppVisible()) return
+          const revision = ++request
           const status = await core.vpn.getStatus()
-          if (status.state !== lastState || status.lastError !== lastError) {
+          if (stopped || revision !== request) return
+          if (status.state !== lastState || status.lastError !== lastError || status.networkRecovery !== lastNetworkRecovery) {
             lastState = status.state
             lastError = status.lastError
+            lastNetworkRecovery = status.networkRecovery
             cb(status)
           }
         }
-        // Fire immediately, then on a 2s interval while mounted.
+        const listener = SlaveVpn.addListener('statusChanged', () => { void tick() })
+        void listener.then(() => tick(), () => undefined)
         void tick()
         const timer = setInterval(() => { void tick() }, 2000)
-        return () => { stopped = true; clearInterval(timer) }
+        return () => {
+          stopped = true
+          clearInterval(timer)
+          void listener.then(handle => handle.remove()).catch(() => undefined)
+        }
       },
       onVpnTraffic: (cb: (s: TrafficStats) => void) => {
         // Native emits no trafficUpdate event → poll getTraffic each second
@@ -953,7 +986,7 @@ export function installAndroidBridge(): void {
         // touch the core (this is what forced an early gojni load in rc6/rc7).
         let stopped = false
         const tick = async (): Promise<void> => {
-          if (stopped) return
+          if (stopped || !isAppVisible()) return
           try { cb(await core.vpn.getTraffic()) } catch { /* ignore */ }
         }
         void tick()
@@ -971,8 +1004,18 @@ export function installAndroidBridge(): void {
       onUpdateDownloaded: () => () => undefined,
       onUpdateProgress: () => () => undefined,
       onNotification: () => () => undefined,
-      onServerLatency: (cb: (p: { proxyName: string; latencyMs: number | null; success: boolean }) => void) =>
-        core.events.onServerLatency(cb),
+      onServerLatency: (callback: (result: ServerLatencyPayload) => void) => {
+        const unsubscribe = core.events.onServerLatency(callback)
+        offlineLatencyListeners.add(callback)
+        return () => {
+          unsubscribe()
+          offlineLatencyListeners.delete(callback)
+        }
+      },
+      onServerProbeNetworkChanged: (callback: () => void) => {
+        const listener = SlaveVpn.addListener('probeNetworkChanged', callback)
+        return () => { void listener.then(handle => handle.remove()).catch(() => undefined) }
+      },
       onProxyChanged: (cb: (name: string) => void) => {
         // Drive the store's selectedProxy (active-server indication). Native
         // emits nothing, so we seed the persisted choice and then poll the real
@@ -984,7 +1027,7 @@ export function installAndroidBridge(): void {
         }
         if (currentSelectedProxy) emit(currentSelectedProxy)
         const tick = async (): Promise<void> => {
-          if (stopped) return
+          if (stopped || !isAppVisible()) return
           try {
             const { status } = await SlaveVpn.getStatus()
             emit(status?.activeProxy ?? null)
@@ -1108,7 +1151,9 @@ export function installAndroidBridge(): void {
         // The fingerprint is baked into the compiled config — re-apply it to the
         // running tunnel so the change takes effect immediately (like setMode),
         // not only on the next manual reconnect.
-        if (fingerprintChanged) await reconnectIfConnected(() => core.vpn.connect())
+        if (fingerprintChanged || payload['nodeFingerprints'] !== undefined) {
+          await reconnectIfConnected(() => core.vpn.connect())
+        }
       }),
     },
     provider: {
@@ -1127,9 +1172,25 @@ export function installAndroidBridge(): void {
           return []
         }
       }),
-      // The ServersPage refresh button uses the same shared probe pipeline as
-      // vpn.probeAll, so both entry points now have identical behavior.
-      probe: () => wrap(() => core.vpn.probeAll()),
+      probe: () => wrap(async () => {
+        const { status } = await SlaveVpn.getStatus()
+        if (status.state === 'connected') {
+          await core.vpn.probeAll()
+          return
+        }
+        if (status.state === 'connecting' || status.state === 'reconnecting') {
+          throw new Error('Дождитесь подключения VPN, чтобы проверить серверы')
+        }
+        const { config } = await configProvider.compile()
+        const listener = await SlaveVpn.addListener('offlineServerLatency', result => {
+          offlineLatencyListeners.forEach(callback => callback({ ...result, latencyMs: result.success ? result.latencyMs : null }))
+        })
+        try {
+          await SlaveVpn.probeOffline({ config })
+        } finally {
+          await listener.remove().catch(() => undefined)
+        }
+      }),
     },
     safeMode: {
       getStatus: async () => ok({ inSafeMode: false } as never),

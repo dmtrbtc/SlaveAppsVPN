@@ -45,7 +45,8 @@ test('latency mode picks the lowest-latency node and reports scores', async () =
   balancer.configure({ enabled: true, mode: 'latency' })
   balancer.start(['fast', 'slow'])
   try {
-    await balancer.probeAll(['fast', 'slow'])
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(prober.calls.length, 2)
     prober.advance()
 
     assert.deepEqual(selected, ['fast'])
@@ -119,14 +120,19 @@ test('probes use the gstatic 204 URL with a bounded timeout', async () => {
   assert.ok(call.timeoutMs > 0 && call.timeoutMs <= 10_000)
 })
 
-test('stop clears the periodic timer (no probe rounds afterwards)', async () => {
-  const { balancer } = makeBalancer({ a: [10] })
+test('stop clears the periodic timer (no probe rounds afterwards)', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const { prober, balancer, selected } = makeBalancer({ a: [10] })
   balancer.configure({ enabled: true })
   balancer.start(['a'])
+  const interval = balancer.getState().probeIntervalMs
+  assert.equal(prober.calls.length, 1)
   balancer.stop()
-  // Let the immediate first round settle before taking the baseline.
-  await new Promise(r => setImmediate(r))
-  const before = balancer.getState().nodes[0].probeCount
-  await new Promise(r => setTimeout(r, 30))
-  assert.equal(balancer.getState().nodes[0].probeCount, before)
+  await new Promise(resolve => setImmediate(resolve))
+  t.mock.timers.tick(interval * 2)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(prober.calls.length, 1)
+  assert.deepEqual(selected, [])
+  assert.deepEqual(balancer.getState().nodes, [])
+  assert.equal(balancer.getState().currentBest, null)
 })

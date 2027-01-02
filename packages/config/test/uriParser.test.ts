@@ -1,6 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { parseProxyUri, parseProxyUriSafe, parseProxyUriList } from '../src/subscription/uriParser.ts'
+import { createRequire } from 'node:module'
+const require = createRequire(import.meta.url)
+const { parseProxyUri, parseProxyUriSafe, parseProxyUriList } =
+  require('../dist/cjs/subscription/uriParser.js') as typeof import('../src/subscription/uriParser')
 
 const b64 = (s: string) => Buffer.from(s, 'utf-8').toString('base64')
 

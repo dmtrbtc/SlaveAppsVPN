@@ -11,6 +11,7 @@ export type EngineType = 'mihomo' | 'singbox' | 'xray'
 
 export interface EngineInitConfig {
   binaryPath: string
+  xraySidecarBinaryPath?: string
   workingDir: string
   apiPort: number
   apiSecret: string
@@ -45,6 +46,7 @@ export interface ConnectionProfile {
    * ConfigGenerator/Compiler.
    */
   utlsFingerprint?: string
+  nodeFingerprints?: Record<string, string>
 }
 
 export interface TunHooks {
@@ -58,6 +60,10 @@ export interface VPNEngine {
 
   initialize(config: EngineInitConfig): Promise<void>
   start(profile: ConnectionProfile): Promise<void>
+  isSelectionUnconfirmed?(): boolean
+  markSelectionUnconfirmed?(): void
+  /** Interrupt pending startup or selection before the serialized stop/replace reaches the engine. */
+  cancelStartup?(reason: 'stop' | 'replace'): void
   stop(reason?: StopReason): Promise<void>
   restart(reason: StopReason): Promise<void>
 

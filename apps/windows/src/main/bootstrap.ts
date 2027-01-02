@@ -150,6 +150,7 @@ async function _bootstrap(safeModeFlag: boolean): Promise<void> {
 
   runtimeService = new RuntimeServiceImpl({
     manager: runtimeManager,
+    storedSource: !hasProvider && !!configSource,
     ...(configSource ? { configSource } : {}),
     getSettings: () => settings.getAll(),
     apiPort: VPN.MIHOMO_API_PORT,
@@ -158,6 +159,7 @@ async function _bootstrap(safeModeFlag: boolean): Promise<void> {
     workingDir: engineConfig.workingDir,
     setSettings: async (patch) => { await settings.patch(patch) },
     waitForSettings: () => settings.waitForPersistence(),
+    selectionWriteVersion: () => settings.selectionWriteVersion,
   })
 
   recoveryCoordinator = new RecoveryCoordinator(runtimeManager)
@@ -198,16 +200,61 @@ async function _bootstrap(safeModeFlag: boolean): Promise<void> {
   log.info({ safeMode: getSafeModeManager().isSafeMode() }, 'Bootstrap complete')
 }
 
+let releaseMembership: (() => void) | undefined
+
+function bindMembership(runtime: RuntimeServiceImpl, balancer: ReturnType<typeof getNodeBalancerService>): () => void {
+  const aggregate = getSubscriptionAggregator()
+  let applied: string | null = null
+  let revision = 0
+
+  const cached = () => {
+    const snapshot = aggregate.getLastSnapshot()
+    if (!snapshot || snapshot.warnings.length) return null
+    const names = getProxyNamesFromYaml(snapshot.yaml)
+    if (names.length !== snapshot.totalProxies) return null
+    return {
+      names, revision: String(revision) + '/' + snapshot.revision,
+      applied: applied === snapshot.hash,
+    }
+  }
+  balancer.setProxyNamesProvider(async () => {
+    const requested = await aggregate.getSnapshotOrFetch()
+    return requested === aggregate.getLastSnapshot() ? cached() : null
+  }, cached)
+  const invalidate = () => {
+    revision++
+    applied = null
+    balancer.invalidateMembership()
+  }
+  const unwatch = aggregate.watchMembership(() => {
+    runtime.invalidateProfileMembership()
+    invalidate()
+  })
+  const clear = getConfigSourceService().onCleared(() => {
+    runtime.clearStoredSource()
+    aggregate.invalidateConfigSource()
+  })
+  const unbind = runtime.watchProfile(hash => {
+    invalidate()
+    if (hash && hash === aggregate.getLastSnapshot()?.hash) {
+      applied = hash
+      balancer.refreshCached()
+    }
+  })
+  return () => {
+    clear()
+    unwatch()
+    unbind()
+    balancer.stop()
+  }
+}
+
 // Wires tray menu actions and live updates to the runtime / balancer.
 function wireTray(runtime: RuntimeServiceImpl, settings: ReturnType<typeof getSettingsStore>): void {
   const log = getLogger()
   const balancer = getNodeBalancerService(VPN.MIHOMO_API_PORT, getRuntimeApiSecret())
-  // The balancer needs the aggregated proxy names; resolve them lazily from
-  // the subscription snapshot so a fresh node list is picked up on every enable.
-  balancer.setProxyNamesProvider(async () => {
-    const snapshot = await getSubscriptionAggregator().getSnapshotOrFetch()
-    return getProxyNamesFromYaml(snapshot.yaml)
-  })
+  releaseMembership?.()
+  releaseMembership = bindMembership(runtime, balancer)
 
   const profileStore = getProfileStore()
 
@@ -224,9 +271,8 @@ function wireTray(runtime: RuntimeServiceImpl, settings: ReturnType<typeof getSe
       }
     },
     setBalancerEnabled: async (enabled) => {
-      await balancer.setEnabled(enabled)
-      await settings.patch({ balancerEnabled: enabled })
-      updateTrayBalancer(enabled)
+      const operation = await balancer.setEnabled(enabled, settings)
+      if (operation.isCurrent()) updateTrayBalancer(enabled)
     },
     applyProfile: async (id) => {
       const profile = profileStore.getById(id)
@@ -317,6 +363,8 @@ export async function clearSubscriptionCache(): Promise<void> {
 }
 
 export async function shutdownBootstrap(): Promise<void> {
+  releaseMembership?.()
+  releaseMembership = undefined
   if (subscriptionRefreshTimer) {
     clearInterval(subscriptionRefreshTimer)
     subscriptionRefreshTimer = null

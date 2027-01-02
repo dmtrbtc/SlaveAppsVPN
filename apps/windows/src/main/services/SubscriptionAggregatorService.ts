@@ -101,6 +101,17 @@ function removeSourcesSupersededByConfigSource(
 export class SubscriptionAggregatorService {
   private lastSnapshot: AggregatedSnapshot | null = null
   private snapshotDirty = true
+  private membershipListener?: () => void
+
+  watchMembership(listener: () => void): () => void {
+    this.membershipListener = listener
+    return () => { if (this.membershipListener === listener) delete this.membershipListener }
+  }
+
+  private markDirty(): void {
+    this.snapshotDirty = true
+    this.membershipListener?.()
+  }
   private snapshotRevision = 0
   private invalidationRevision = 0
   private operationTail: Promise<void> = Promise.resolve()
@@ -140,7 +151,7 @@ export class SubscriptionAggregatorService {
     this.sources.delete(id)
     this.cachedResults.delete(id)
     this.fetchedAt.delete(id)
-    this.snapshotDirty = true
+    this.markDirty()
   }
 
   invalidateAll(): void {
@@ -153,7 +164,7 @@ export class SubscriptionAggregatorService {
     this.cachedConfigSource = null
     this.configSourceCacheInitialized = false
     this.lastSnapshot = null
-    this.snapshotDirty = true
+    this.markDirty()
   }
 
   // Structural mutations (enable/disable/reorder/rename) only require rebuilding
@@ -161,7 +172,7 @@ export class SubscriptionAggregatorService {
   // caches or download every subscription again.
   invalidateSnapshot(): void {
     ++this.invalidationRevision
-    this.snapshotDirty = true
+    this.markDirty()
   }
 
   invalidateConfigSource(): void {
@@ -250,6 +261,7 @@ export class SubscriptionAggregatorService {
       revision: this.snapshotRevision,
       hash,
     }
+    if (previous && previous.hash !== hash && !this.snapshotDirty) this.membershipListener?.()
     this.lastSnapshot = snapshot
     this.snapshotDirty = false
     log.info({
@@ -353,7 +365,7 @@ export class SubscriptionAggregatorService {
     } else {
       this.sources.delete(id)
     }
-    this.snapshotDirty = true
+    this.markDirty()
   }
 
   private async refreshSource(id: string): Promise<SubscriptionEntry | null> {
@@ -378,6 +390,7 @@ export class SubscriptionAggregatorService {
 
   private async refreshSources(): Promise<SubscriptionEntry[]> {
     const revision = this.invalidationRevision
+    this.markDirty()
     const list = getSubscriptionStore().list().filter(entry => entry.enabled)
     await Promise.all(list.map(async (entry) => {
       this.expireSource(entry.id)

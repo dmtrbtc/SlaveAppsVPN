@@ -1,6 +1,6 @@
 {
   "name": "@slave-vpn/windows",
-  "version": "0.3.0",
+  "version": "0.3.1-dev.5",
   "description": "SLAVE VPN — Windows desktop client",
   "author": {
     "name": "SLAVE VPN",
@@ -14,9 +14,9 @@
     "preview": "electron-vite preview",
     "postinstall": "electron-builder install-app-deps",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
-    "test:renderer": "node --test test/serverQueries.test.ts test/androidStorageHydration.test.ts test/androidSettingsMigration.test.ts test/emptyHydrationRetry.test.ts test/updateAtomParser.test.ts test/androidNodeLatency.test.ts test/nodeLatencyDisplay.test.ts test/androidSelectedProxy.test.ts test/connectionTarget.test.ts test/windowsSettingsStorage.test.ts test/isolatedSettingsSmoke.test.cjs test/updateChannel.test.ts test/serverHealth.test.ts",
+    "test:renderer": "node --test test/serverQueries.test.ts test/androidStorageHydration.test.ts test/androidSettingsMigration.test.ts test/emptyHydrationRetry.test.ts test/updateAtomParser.test.ts test/androidNodeLatency.test.ts test/androidSubscriptionFetch.test.ts test/nodeLatencyDisplay.test.ts test/latencyReceiptCache.test.ts test/androidSelectedProxy.test.ts test/connectionTarget.test.ts test/windowsSettingsStorage.test.ts test/isolatedSettingsSmoke.test.cjs test/updateChannel.test.ts test/recoveryPhaseVisibility.test.cjs test/reconnectDisplayTruth.test.cjs test/domainInput.test.ts test/androidRoutePreview.test.ts test/routePreviewPublication.test.ts test/balancerRecommendation.test.cjs test/bootstrapLifetime.test.cjs test/serverHealth.test.ts test/nodeFingerprintSettings.test.ts",
     "test:queries": "pnpm test:renderer",
-    "test:lifecycle": "node --test test/windowsLifecycle.test.cjs test/safeModeManager.test.cjs",
+    "test:lifecycle": "node --test test/windowsLifecycle.test.cjs test/membership.test.cjs test/unboundNodeHealth.test.cjs test/safeModeManager.test.cjs",
     "pack": "pnpm build && electron-builder --dir",
     "dist": "pnpm build && electron-builder --publish never",
     "clean": "rimraf out dist release"
@@ -33,11 +33,11 @@
     "@slave-vpn/runtime": "workspace:*",
     "@slave-vpn/shared": "workspace:*",
     "@slave-vpn/state-sync": "workspace:*",
-    "@capacitor/core": "^7.0.0",
+    "@capacitor/core": "7.6.9",
     "@capacitor/preferences": "^7.0.0",
     "electron-updater": "^6.8.9",
     "pino": "^9.6.0",
-    "zod": "^3.24.1",
+    "zod": "4.6.6",
     "@radix-ui/react-dialog": "^1.1.6",
     "@radix-ui/react-dropdown-menu": "^2.1.6",
     "@radix-ui/react-progress": "^1.1.2",
@@ -52,7 +52,7 @@
     "clsx": "^2.1.1",
     "framer-motion": "^12.7.3",
     "lucide-react": "^0.475.0",
-    "react-router-dom": "^7.18.2",
+    "react-router-dom": "7.18.5",
     "tailwind-merge": "^2.6.0",
     "zustand": "^5.0.3"
   },

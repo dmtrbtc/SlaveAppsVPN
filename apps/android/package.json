@@ -1,6 +1,6 @@
 {
   "name": "@slave-vpn/android",
-  "version": "0.3.0",
+  "version": "0.3.1-dev.5",
   "private": true,
   "description": "SLAVE VPN — Android client (Capacitor wrapper)",
   "scripts": {
@@ -17,9 +17,9 @@
     "clean": "rimraf android/app/build node_modules"
   },
   "dependencies": {
-    "@capacitor/android": "^7.0.0",
+    "@capacitor/android": "7.6.9",
     "@capacitor/app": "^7.0.0",
-    "@capacitor/core": "^7.0.0",
+    "@capacitor/core": "7.6.9",
     "@capacitor/filesystem": "^7.0.0",
     "@capacitor/preferences": "^7.0.0",
     "@capacitor/status-bar": "^7.0.0",
@@ -33,7 +33,7 @@
     "@slave-vpn/state-sync": "workspace:*"
   },
   "devDependencies": {
-    "@capacitor/cli": "^7.0.0",
+    "@capacitor/cli": "7.6.9",
     "@slave-vpn/tsconfig": "workspace:*",
     "@types/node": "^22.10.5",
     "rimraf": "^6.0.1",

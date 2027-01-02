@@ -37,6 +37,46 @@ const base = {
   apiSecret: 'test-secret',
 }
 
+const yaml = createRequire(require.resolve('@slave-vpn/config'))('js-yaml')
+
+test('Android keeps ordinary DNS on the chosen provider and adds its alternate for node hostnames', async () => {
+  for (const vpnMode of ['full', 'bypass']) {
+    const { config } = await compileAndroidEngineConfig({ ...base, vpnMode })
+    const { dns } = yaml.load(config)
+    assert.deepEqual(dns.nameserver, ['https://8.8.8.8/dns-query'])
+    const nodeDns = ['https://8.8.8.8/dns-query', 'https://8.8.4.4/dns-query']
+    assert.deepEqual(dns['proxy-server-nameserver'], nodeDns)
+    assert.deepEqual(dns['nameserver-policy']['+.node.example.com'], nodeDns)
+  }
+})
+
+test('Android respects explicit resolver choices for proxy hostnames', async () => {
+  const endpoint = 'https://dns.example.org/dns-query'
+  for (const input of [
+    { dohProvider: { id: 'custom', customUrl: endpoint } },
+    { customDnsProfile: { customResolvers: [{ id: 'local', url: endpoint, type: 'doh' }] } },
+  ]) {
+    const { config } = await compileAndroidEngineConfig({ ...base, ...input })
+    assert.deepEqual(yaml.load(config).dns['proxy-server-nameserver'], [endpoint])
+  }
+})
+
+test('Android strips a damaged pqv, keeps the node connectable and reports a warning', async () => {
+  const damaged = { ...base, proxies: [{ ...proxy, name: 'orel', securityType: 'reality', extra: {
+    ...proxy.extra, servername: 'cover.invalid', flow: 'xtls-rprx-vision',
+    'reality-opts': { 'public-key': 'synthetic', 'short-id': 'a19c',
+      'mldsa65-verify': 'B'.repeat(2601), 'support-x25519mlkem768': true,
+      'fragment-client-hello': true },
+  } }] }
+  const result = await compileAndroidEngineConfig(damaged)
+  assert.doesNotMatch(result.config, /mldsa65-verify/)
+  assert.match(result.config, /public-key: synthetic/)
+  assert.match(result.config, /short-id: a19c/)
+  assert.match(result.config, /support-x25519mlkem768: true/)
+  assert.ok(result.warnings.some((warning) => warning.includes('orel') && warning.includes('2601')),
+    `expected a damaged-pqv warning, got: ${JSON.stringify(result.warnings)}`)
+})
+
 test('Android compiler falls back to secure DNS for invalid persisted presets', async () => {
   const expected = await compileAndroidEngineConfig(base)
   for (const dnsPreset of ['google', '', 'unknown-preset', 42, {}]) {
@@ -69,6 +109,18 @@ test('Android split stays proxy-default after removing legacy androidRouting', a
   assert.match(result.config, /DOMAIN-SUFFIX,node\.example\.com,DIRECT/)
   assert.match(result.config, /MATCH,SLAVE-SELECT/)
   assert.doesNotMatch(result.config, /MATCH,DIRECT/)
+})
+
+test('Android config is battery-tuned: keep-alive 30s + warning log-level', async () => {
+  const result = await compileAndroidEngineConfig(base)
+
+  // A 15s TCP keep-alive on every proxied socket keeps the cellular modem from
+  // idling; 30s halves the wakeups while native network monitoring still
+  // reconnects instantly on hand-offs.
+  assert.match(result.config, /^keep-alive-interval: 30$/m)
+  // 'info' logs every connection open/close across JNI — continuous CPU churn
+  // proportional to traffic; Android keeps the ring buffer for real problems.
+  assert.match(result.config, /^log-level: warning$/m)
 })
 
 test('full mode does not read geosite categories when no policy needs them', async () => {
@@ -220,4 +272,32 @@ test('typed Android provider owns platform-source collection before compilation'
   assert.match(result.config, /secret: provider-secret/)
   assert.equal(result.proxyCount, 1)
   assert.ok(result.warnings.includes('cached subscription used'))
+})
+
+test('embedded Android engine owns Vision dispatch only when enabled', async () => {
+  const vision = { ...proxy, securityType: 'reality', extra: { ...proxy.extra,
+    flow: 'xtls-rprx-vision', servername: 'example.invalid',
+    'reality-opts': { 'public-key': 'synthetic', 'short-id': 'abcd' },
+    'slave-xray-vision': true,
+  } }
+  for (const [embeddedFinalMask, expected] of [
+    [true, true], [false, undefined],
+  ] as const) {
+    const { config } = await compileAndroidEngineConfig({
+      ...base, proxies: [vision], embeddedFinalMask,
+    })
+    assert.equal(yaml.load(config).proxies[0]['slave-xray-vision'], expected)
+  }
+})
+
+test('embedded Android engine dispatches XHTTP REALITY without Vision flow', async () => {
+  const xhttp = { ...proxy, securityType: 'reality', network: 'xhttp', extra: { ...proxy.extra,
+    network: 'xhttp', servername: 'example.invalid',
+    'xhttp-opts': { path: '/test', mode: 'auto' },
+    'reality-opts': { 'public-key': 'synthetic', 'short-id': 'abcd' },
+  } }
+  const { config } = await compileAndroidEngineConfig({
+    ...base, proxies: [xhttp], embeddedFinalMask: true,
+  })
+  assert.equal(yaml.load(config).proxies[0]['slave-xray-vision'], true)
 })

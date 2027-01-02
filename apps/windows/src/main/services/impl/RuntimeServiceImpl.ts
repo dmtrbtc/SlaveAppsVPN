@@ -1,7 +1,8 @@
 import { randomUUID } from 'crypto'
 import { Notification } from 'electron'
 import { VPN, INITIAL_VPN_STATUS } from '@slave-vpn/shared'
-import type { VPNStatus, VPNMode, VPNConnectionState } from '@slave-vpn/shared'
+import type { ModeAuthority, WindowsVpnStatus } from '../../../shared/ipc/types'
+import type { VPNMode, VPNConnectionState } from '@slave-vpn/shared'
 import { RuntimeManager } from '@slave-vpn/runtime'
 import {
   diffConnectionProfiles,
@@ -11,7 +12,7 @@ import {
 import type { RuntimeState, HealthStatus, ConnectionProfile } from '@slave-vpn/runtime'
 import type { ConfigSource } from '@slave-vpn/provider'
 import type { DnsProfile } from '@slave-vpn/dns'
-import type { RuntimeService } from '../RuntimeService'
+import type { ProxySelectionOutcome, RuntimeService } from '../RuntimeService'
 import type {
   AppSettings,
   RuntimeEvent,
@@ -30,7 +31,7 @@ import { normalizeSubscriptionContent, parseProxiesFromYaml } from '@slave-vpn/c
 import { buildEngineDnsProfile, resolveDohUrl } from '../DnsProfileService'
 import { getRoutingScenarioService } from '../RoutingScenarioService'
 import { getSubscriptionStore } from '../SubscriptionStore'
-import { getSubscriptionAggregator } from '../SubscriptionAggregatorService'
+import { getSubscriptionAggregator, type AggregatedSnapshot } from '../SubscriptionAggregatorService'
 import { enableSystemProxy, disableSystemProxy } from './sources/WindowsSystemProxy'
 import { classifyProxyFailure } from '@slave-vpn/core'
 import type { ProxyFailureCode } from '@slave-vpn/core'
@@ -136,7 +137,7 @@ function makeEvent(
 function classifyHealthDegradation(h: HealthStatus): RuntimeEventKind | null {
   if (!h.connectivityOk) return 'health.offline'
   if (!h.dnsOk) return 'health.dns_failure'
-  if (!h.tunAvailable) return 'health.tunnel_unstable'
+  if (h.tunAvailable === false) return 'health.tunnel_unstable'
   const score = computeHealthScore(h)
   return score < 80 ? 'health.degraded' : null
 }
@@ -165,7 +166,7 @@ function buildSuggestion(
 ): string | null {
   if (captivePortal) return 'Обнаружен captive portal — подключитесь к сети через браузер'
   if (!h.dnsOk) return 'DNS не работает — попробуйте сменить DNS-профиль'
-  if (!h.tunAvailable) return 'TUN-адаптер недоступен — перезапустите приложение от имени администратора'
+  if (h.tunAvailable === false) return 'TUN-адаптер недоступен — перезапустите приложение от имени администратора'
   if (quarantinedNodes > 0) return `${quarantinedNodes} узлов в карантине — попробуйте другой прокси`
   if (!h.connectivityOk) return 'Нет связи с сервером — проверьте настройки прокси или смените узел'
   return null
@@ -176,6 +177,7 @@ function buildSuggestion(
 export interface RuntimeServiceConfig {
   manager: RuntimeManager
   configSource?: ConfigSource
+  storedSource?: boolean
   getSettings: () => AppSettings
   apiPort?: number
   apiSecret?: string
@@ -183,6 +185,7 @@ export interface RuntimeServiceConfig {
   workingDir?: string
   setSettings?: (patch: Partial<AppSettings>) => void | Promise<void>
   waitForSettings?: () => Promise<AppSettings>
+  selectionWriteVersion?: () => number
 }
 
 // ─── Implementation ───────────────────────────────────────────────────────────
@@ -197,6 +200,7 @@ export class RuntimeServiceImpl implements RuntimeService {
   private readonly workingDir: string
   private readonly setSettings: (patch: Partial<AppSettings>) => void | Promise<void>
   private readonly waitForSettings: () => Promise<AppSettings>
+  private readonly selectionWriteVersion: () => number
 
   private currentMode: VPNMode = 'blocked'
   private connectedAt: number | null = null
@@ -207,7 +211,26 @@ export class RuntimeServiceImpl implements RuntimeService {
   private profileResolutionTail: Promise<void> = Promise.resolve()
   private connectionEpoch = 0
   private selectionRevision = 0
+  // Intent revisions fence work. Reads, pushes and acknowledgements have a
+  // distinct publication order, even during the same intent.
+  private statusSequence = 0
+  private confirmedSelection: { revision: number; target: string; fallbackFrom?: number } | null = null
+  private pendingSelection: {
+    revision: number; target: string; owner: number; restore: string | null
+  } | null = null
+  private selectionWrite: Promise<void> = Promise.resolve()
   private modeRevision = 0
+  private readonly modeSource = randomUUID()
+  private admission = 0
+  private admittedRequest: string | undefined
+  private readonly modeBusyRequests: string[] = []
+
+  private modeAuthority(): ModeAuthority {
+    return { source: this.modeSource, epoch: this.connectionEpoch, revision: this.admission,
+      ...(this.admittedRequest ? { requestId: this.admittedRequest } : {}) }
+  }
+
+  private modeUpdate: { epoch: number; revision: number; requestId: string | undefined } | undefined
   private discoveryRevision = 0
 
   // Throttle error classification — don't spam the same error every log line
@@ -218,24 +241,50 @@ export class RuntimeServiceImpl implements RuntimeService {
   private connectLock = false
   private disconnectLock = false
 
+  private storedSource = false
+  private sourceVersion = 0
+  private membershipRevision = 0
+
+  invalidateProfileMembership(): void {
+    this.membershipRevision++
+  }
+
+  private profileListener?: (hash: string | null) => void
+
+  watchProfile(listener: (hash: string | null) => void): () => void {
+    this.profileListener = listener
+    return () => { if (this.profileListener === listener) delete this.profileListener }
+  }
+
+  clearStoredSource(): void {
+    this.sourceVersion++
+    if (this.storedSource) this.configSource = undefined
+    this.storedSource = false
+  }
+
   setConfigSource(source: ConfigSource): void {
+    this.sourceVersion++
+    this.storedSource = true
     this.configSource = source
   }
 
   constructor(config: RuntimeServiceConfig) {
     this.manager = config.manager
     this.configSource = config.configSource
+    this.storedSource = config.storedSource === true
     this.getSettings = config.getSettings
     this.apiPort = config.apiPort ?? VPN.MIHOMO_API_PORT
     this.apiSecret = config.apiSecret ?? ''
     this.binaryPath = config.binaryPath ?? ''
     this.workingDir = config.workingDir ?? ''
     this.setSettings = config.setSettings ?? (() => undefined)
+    this.selectionWriteVersion = config.selectionWriteVersion ?? (() => 0)
     this.waitForSettings = config.waitForSettings ?? (() => Promise.resolve(this.getSettings()))
 
     this.manager.on('stateChanged', ({ state }) => {
       getLogger().info({ state, connectionDesired: this.manager.isConnectionDesired(),
         generation: this.connectionEpoch }, 'runtime.state.changed')
+      if (state !== 'running') this.profileListener?.(null)
       if (state === 'running') {
         this.connectedAt = Date.now()
         this.lastError = null
@@ -246,10 +295,6 @@ export class RuntimeServiceImpl implements RuntimeService {
         this.notifyOs('SLAVE VPN', 'Подключено')
         // Async: discover active proxy after engine is up
         this.refreshActiveProxy().catch(() => undefined)
-        // Record success for active proxy
-        if (this.activeProxy) {
-          getNodeHealthManager().recordSuccess(this.activeProxy)
-        }
       } else if (state === 'idle') {
         const wasConnected = this.connectedAt !== null
         this.connectedAt = null
@@ -314,6 +359,20 @@ export class RuntimeServiceImpl implements RuntimeService {
       }
     })
 
+    // A damaged pqv must never again kill the whole engine: the generator
+    // strips it (keeping classical REALITY auth) and tells us which nodes were
+    // affected so the user learns the link — not the app — is broken.
+    this.manager.on('mldsa65Sanitized', ({ nodes }) => {
+      const names = nodes.map((n) => `${n.name} (${n.length} символов вместо 2603)`).join(', ')
+      const message =
+        `Повреждён ключ проверки ML-DSA (pqv) у узла(ов): ${names}. ` +
+        'Дополнительная верификация отключена, классическая REALITY-аутентификация сохранена. ' +
+        'Запросите у продавца новую ссылку на ключ.'
+      getLogger().warn({ from: 'engine' }, message)
+      sendToRenderer(IpcChannel.EVENT_RUNTIME_EVENT,
+        makeEvent('proxy.mldsa65_sanitized', 'warning', message, { nodes: nodes.map((n) => n.name) }))
+    })
+
     // Subscribe to Mihomo log output: forward to pino + classify for IPC events.
     // ProcessManager now parses the actual Mihomo level from the structured log line.
     this.manager.on('logLine', ({ level, message }) => {
@@ -340,11 +399,6 @@ export class RuntimeServiceImpl implements RuntimeService {
         this.lastClassifiedAt = now
         sendToRenderer(IpcChannel.EVENT_RUNTIME_EVENT,
           makeEvent(classified.kind, 'warning', classified.userMessage))
-
-        // Record failure against the active proxy for node health tracking
-        if (this.activeProxy) {
-          getNodeHealthManager().recordFailure(this.activeProxy, classified.kind)
-        }
       }
     })
   }
@@ -428,6 +482,7 @@ export class RuntimeServiceImpl implements RuntimeService {
     yaml: string
     proxyCount: number
     source: 'aggregator' | 'configSource'
+    snapshot?: AggregatedSnapshot
     snapshotRevision?: number
     snapshotHash?: string
   }> {
@@ -442,6 +497,7 @@ export class RuntimeServiceImpl implements RuntimeService {
           yaml: snapshot.yaml,
           proxyCount: snapshot.totalProxies,
           source: 'aggregator',
+          snapshot,
           snapshotRevision: snapshot.revision,
           snapshotHash: snapshot.hash,
         }
@@ -460,6 +516,16 @@ export class RuntimeServiceImpl implements RuntimeService {
     throw new Error('No subscription configured — add one in Подписки tab or complete onboarding')
   }
 
+  // A refresh may itself invalidate the previous membership. Admit only the
+  // returned cache object (even a same-hash replacement may follow a clear),
+  // then fence later changes across settings and manager awaits by generation.
+  private captureMembership(snapshot?: AggregatedSnapshot): number {
+    if (snapshot && getSubscriptionAggregator().getLastSnapshot() !== snapshot) {
+      throw new Error('Subscription snapshot superseded')
+    }
+    return this.membershipRevision
+  }
+
   private buildDesiredProfile(subscriptionYaml: string, settings: AppSettings): ConnectionProfile {
     const mode = settings.vpnMode
     const desiredSelectedProxy = settings.selectedProxy ?? undefined
@@ -475,6 +541,7 @@ export class RuntimeServiceImpl implements RuntimeService {
       dnsProfile: this.buildDnsProfileForEngine(settings),
       ...(routingPolicy ? { routingPolicy } : {}),
       utlsFingerprint: settings.utlsFingerprint ?? 'randomized',
+      ...(settings.nodeFingerprints ? { nodeFingerprints: settings.nodeFingerprints } : {}),
     }
   }
 
@@ -505,28 +572,111 @@ export class RuntimeServiceImpl implements RuntimeService {
     }
   }
 
+  // Serialize only writes, never engine work. A queued choice can replace an
+  // outstanding intent, but must inherit its last committed rollback point.
+  private queueSelectionWrite(action: () => Promise<void>): Promise<void> {
+    // Reject the caller, keep the queue usable. waitForSettings gates reads on durable success.
+    const operation = this.selectionWrite.then(action)
+    this.selectionWrite = operation.catch(() => undefined)
+    return operation
+  }
+
+  private ownsSelection(revision: number): boolean {
+    const pending = this.pendingSelection
+    return pending?.revision === revision && pending.owner === this.selectionWriteVersion() &&
+      pending.target === this.getSettings().selectedProxy
+  }
+
+  private async saveIntent(revision: number, target: string): Promise<void> {
+    const prior = this.pendingSelection
+    const restore = prior && this.ownsSelection(prior.revision)
+      ? prior.restore : this.getSettings().selectedProxy ?? null
+    // SettingsStore.patch changes its version synchronously, including same-name writes.
+    const write = this.setSettings({ selectedProxy: target })
+    this.pendingSelection = { revision, target, restore, owner: this.selectionWriteVersion() }
+    await write
+    await this.waitForSettings()
+  }
+
+  private modeSaveError(): Error {
+    return Object.assign(new Error('Режим применён, но сохранить настройку не удалось.'), {
+      code: 'MODE_NOT_SAVED',
+    })
+  }
+
+  private selectionError(): Error {
+    return Object.assign(new Error('Выбор сервера не подтверждён. Переподключите VPN.'), { code: 'PROXY_UNCONFIRMED' })
+  }
+
+  private async restoreIntent(revision: number): Promise<void> {
+    const pending = this.pendingSelection
+    if (!pending || pending.revision !== revision) return
+    if (!this.ownsSelection(revision)) {
+      this.pendingSelection = null
+      return
+    }
+
+    // The engine can accept fallback AUTO before its write is superseded.
+    // Keep the pre-fallback cancellation point until reconciliation is durable.
+    const runningAuto = () => !this.manager.isSelectionUnconfirmed?.() && revision === this.selectionRevision &&
+      this.manager.getState() === 'running' && this.manager.getCurrentProfile()?.selectedProxy === AUTO_GROUP
+    if (pending.restore !== AUTO_GROUP && runningAuto()) {
+      await this.saveIntent(revision, AUTO_GROUP)
+      if (!runningAuto() || !this.ownsSelection(revision)) return
+      this.pendingSelection = null
+      this.recordAppliedSelection(revision, AUTO_GROUP)
+      sendToRenderer(IpcChannel.EVENT_VPN_STATUS, this.getStatus())
+      void this.refreshActiveProxy().catch(() => undefined)
+      return
+    }
+
+    this.pendingSelection = null
+    const write = this.setSettings({ selectedProxy: pending.restore })
+    const owner = this.selectionWriteVersion()
+    await write
+    const saved = await this.waitForSettings()
+    if (revision !== this.selectionRevision || !pending.restore ||
+      this.confirmedSelection?.target !== pending.restore ||
+      owner !== this.selectionWriteVersion() || saved.selectedProxy !== pending.restore ||
+      this.manager.getState() !== 'running' ||
+      this.manager.getCurrentProfile()?.selectedProxy !== pending.restore) return
+    // A superseded command may have reached the engine. Reconcile the actual
+    // restored pair without publishing a successful user action for either click.
+    this.confirmedSelection = { revision, target: pending.restore }
+    sendToRenderer(IpcChannel.EVENT_VPN_STATUS, this.getStatus())
+  }
+
   private async persistUnavailableSelectionFallback(
     unavailableSelection: string | null,
     selection: number,
     epoch: number,
+    modeOwner?: number,
   ): Promise<void> {
-    if (!unavailableSelection || selection !== this.selectionRevision ||
-      epoch !== this.connectionEpoch || this.manager.getState() !== 'running' ||
-      this.getSettings().selectedProxy !== unavailableSelection) return
-
-    await this.setSettings({ selectedProxy: AUTO_GROUP })
-    const settings = await this.waitForSettings()
-    if (selection !== this.selectionRevision || epoch !== this.connectionEpoch ||
-      this.manager.getState() !== 'running' || settings.selectedProxy !== AUTO_GROUP) return
-
-    ++this.selectionRevision
-    this.activeProxy = null
-    getLogger().warn('runtime.saved_proxy_unavailable: saved server is absent; selection reset to AUTO')
-    sendToRenderer(IpcChannel.EVENT_VPN_STATUS, this.getStatus())
-    sendToRenderer(IpcChannel.EVENT_PROXY_CHANGED, AUTO_GROUP)
-    sendToRenderer(IpcChannel.EVENT_RUNTIME_EVENT,
-      makeEvent('proxy.selected', 'warning', 'Saved server is unavailable; switched to AUTO'))
-    void this.refreshActiveProxy().catch(() => undefined)
+    if (!unavailableSelection) return
+    const current = () => selection === this.selectionRevision && epoch === this.connectionEpoch &&
+      this.manager.getState() === 'running'
+    await this.queueSelectionWrite(async () => {
+      if (modeOwner !== undefined && modeOwner !== this.modeRevision) throw new Error('Mode change superseded')
+      if (!current() || this.getSettings().selectedProxy !== unavailableSelection ||
+        (this.pendingSelection?.revision === selection && !this.ownsSelection(selection))) return
+      try {
+        await this.saveIntent(selection, AUTO_GROUP)
+      } catch (error) {
+        if (modeOwner === undefined) throw error
+        if (this.manager.isSelectionUnconfirmed?.()) throw this.selectionError()
+        if (!current() || modeOwner !== this.modeRevision) throw new Error('Mode change superseded')
+        throw this.modeSaveError()
+      }
+      if (!current() || !this.ownsSelection(selection)) return
+      this.pendingSelection = null
+      this.confirmedSelection = { revision: ++this.selectionRevision, target: AUTO_GROUP, fallbackFrom: selection }
+      this.activeProxy = null
+      getLogger().warn('runtime.saved_proxy_unavailable: saved server is absent; selection reset to AUTO')
+      sendToRenderer(IpcChannel.EVENT_VPN_STATUS, this.getStatus())
+      sendToRenderer(IpcChannel.EVENT_RUNTIME_EVENT,
+        makeEvent('proxy.selected', 'warning', 'Saved server is unavailable; switched to AUTO'))
+      void this.refreshActiveProxy().catch(() => undefined)
+    })
   }
 
   private async applyDesiredProfile(reason: ConfigUpdateReason): Promise<void> {
@@ -540,13 +690,22 @@ export class RuntimeServiceImpl implements RuntimeService {
     return operation
   }
 
-  private async resolveAndApplyProfile(reason: ConfigUpdateReason, epoch: number): Promise<void> {
+  private async resolveAndApplyProfile(reason: ConfigUpdateReason, epoch: number, requestedMode?: { value: VPNMode; revision: number; requestId: string | undefined }): Promise<void> {
     const operationId = ++this.configOperationId
+    const priorMembership = this.membershipRevision
+    const sourceVersion = this.sourceVersion
     const resolved = await this.fetchSubscriptionYaml()
-    const settings = await this.waitForSettings()
+    const membership = resolved.source === 'configSource' ? priorMembership : this.captureMembership(resolved.snapshot)
+    const saved = await this.waitForSettings()
+    if (requestedMode && requestedMode.revision !== this.modeRevision) throw new Error('Mode change superseded')
+    const settings = requestedMode ? { ...saved, vpnMode: requestedMode.value } : saved
+    if (sourceVersion !== this.sourceVersion || membership !== this.membershipRevision) throw new Error('Subscription source changed')
     if (epoch !== this.connectionEpoch || this.manager.getState() !== 'running') return
-    this.currentMode = settings.vpnMode
+    if (this.manager.isSelectionUnconfirmed?.()) throw this.selectionError()
+    const confirmedMode = this.manager.supportsSelectionConfirmation?.()
+    if (!confirmedMode && !requestedMode) this.currentMode = settings.vpnMode
     if (resolved.proxyCount === 0) {
+      if (reason === 'proxy-change') throw new Error('Список серверов пуст. Обновите список и повторите выбор.')
       getLogger().warn({ operationId, reason, source: resolved.source }, 'config-update skipped: empty proxy list')
       return
     }
@@ -566,13 +725,56 @@ export class RuntimeServiceImpl implements RuntimeService {
       previousProfileHash: previousHash?.slice(0, 12),
       nextProfileHash: nextHash.slice(0, 12),
       profileDiff: diffConnectionProfiles(previous, next),
-      vpnMode: this.currentMode,
+      vpnMode: next.vpnMode,
       desiredSelectedProxy: settings.selectedProxy ?? null,
       observedActiveProxy: this.activeProxy,
     }
     getLogger().info(common, 'config-update requested')
-    const reloadType = await this.manager.updateProfile(next)
-    await this.persistUnavailableSelectionFallback(available.unavailableSelection, selection, epoch)
+    this.profileListener?.(null)
+    const checkSelection = () => {
+      if (epoch !== this.connectionEpoch || !this.manager.isSelectionUnconfirmed?.()) return
+      ++this.discoveryRevision
+      this.activeProxy = null
+      sendToRenderer(IpcChannel.EVENT_VPN_STATUS, this.getStatus())
+      throw this.selectionError()
+    }
+    // Correlate only transitions inside this serialized apply, never the later disk write.
+    if (requestedMode) this.modeUpdate = { epoch, revision: requestedMode.revision, requestId: requestedMode.requestId }
+    const reloadType = await this.manager.updateProfile(next).finally(() => {
+      this.modeUpdate = undefined
+    }).catch(error => {
+      checkSelection()
+      throw error
+    })
+    checkSelection()
+    // Only the accepted profile owns the live mode. Either preference write can fail.
+    if (confirmedMode && epoch === this.connectionEpoch && this.manager.getState() === 'running') {
+      const accepted = this.manager.getCurrentProfile()
+      const fallback = available.unavailableSelection && accepted?.selectedProxy === AUTO_GROUP
+      if (accepted && (requestedMode || fallback || accepted.vpnMode !== this.currentMode)) {
+        this.currentMode = accepted.vpnMode
+        if (fallback && selection === this.selectionRevision) {
+          this.activeProxy = null
+          ++this.discoveryRevision
+          this.confirmedSelection = null
+        }
+        sendToRenderer(IpcChannel.EVENT_VPN_STATUS, this.getStatus())
+      }
+    }
+    if (this.profileListener && membership === this.membershipRevision &&
+        sourceVersion === this.sourceVersion && epoch === this.connectionEpoch &&
+        this.manager.getState() === 'running' && this.manager.getCurrentProfile()?.subscriptionYaml === next.subscriptionYaml) {
+      this.profileListener(resolved.snapshotHash ?? null)
+    }
+    // An older request may actually commit while a newer write waits for
+    // engine admission. A rejected successor must restore that applied target.
+    if (this.pendingSelection && this.ownsSelection(this.pendingSelection.revision) &&
+      epoch === this.connectionEpoch && this.manager.getState() === 'running' && !available.unavailableSelection &&
+      next.selectedProxy && this.manager.getCurrentProfile()?.selectedProxy === next.selectedProxy) {
+      this.pendingSelection.restore = next.selectedProxy
+      if (reason === 'proxy-change') this.recordAppliedSelection(selection, next.selectedProxy)
+    }
+    await this.persistUnavailableSelectionFallback(available.unavailableSelection, selection, epoch, requestedMode?.revision)
     getLogger().info({
       ...common,
       reloadType,
@@ -583,7 +785,7 @@ export class RuntimeServiceImpl implements RuntimeService {
   // ── Active proxy discovery ─────────────────────────────────────────────────
 
   private async refreshActiveProxy(): Promise<void> {
-    if (!this.apiSecret || this.manager.getState() !== 'running') return
+    if (this.manager.isSelectionUnconfirmed?.() || !this.apiSecret || this.manager.getState() !== 'running') return
     const epoch = this.connectionEpoch
     const selection = this.selectionRevision
     const discovery = ++this.discoveryRevision
@@ -631,14 +833,22 @@ export class RuntimeServiceImpl implements RuntimeService {
     }
 
     this.connectLock = true
+    this.modeBusyRequests.length = 0
     const epoch = ++this.connectionEpoch
     const log = getLogger()
     try {
       log.info({ generation: epoch, state, connectionDesired: this.manager.isConnectionDesired() }, 'runtime.connect.begin')
+      // A detached write may still be restoring the previous intent.
+      await this.selectionWrite
+      if (epoch !== this.connectionEpoch) return
       await this.runPreflight()
       await this.waitForSettings()
 
-      const { yaml: subscriptionYaml, proxyCount, source, snapshotRevision, snapshotHash } = await this.fetchSubscriptionYaml(true)
+      const priorMembership = this.membershipRevision
+      const sourceVersion = this.sourceVersion
+      const resolved = await this.fetchSubscriptionYaml(true)
+      const membership = resolved.source === 'configSource' ? priorMembership : this.captureMembership(resolved.snapshot)
+      const { yaml: subscriptionYaml, proxyCount, source, snapshotRevision, snapshotHash } = resolved
       const settings = await this.waitForSettings()
       if (epoch !== this.connectionEpoch) return
       this.currentMode = settings.vpnMode
@@ -667,7 +877,14 @@ export class RuntimeServiceImpl implements RuntimeService {
         desiredSelectedProxy: settings.selectedProxy ?? null,
         observedActiveProxy: this.activeProxy,
       }, 'config-update requested')
+      if (sourceVersion !== this.sourceVersion || membership !== this.membershipRevision) throw new Error('Subscription source changed')
+      this.profileListener?.(null)
       await this.manager.connect(profile)
+      if (this.profileListener && membership === this.membershipRevision &&
+          sourceVersion === this.sourceVersion && epoch === this.connectionEpoch &&
+          this.manager.getState() === 'running' && this.manager.getCurrentProfile()?.subscriptionYaml === subscriptionYaml) {
+        this.profileListener(snapshotHash ?? null)
+      }
       await this.persistUnavailableSelectionFallback(available.unavailableSelection, selection, epoch)
       log.info({ operationId, reason: 'connect', decision: 'engine-start' }, 'config-update completed')
     } catch (error) {
@@ -681,8 +898,22 @@ export class RuntimeServiceImpl implements RuntimeService {
     }
   }
 
-  async disconnect(): Promise<void> {
+  private cancelSelection(): void {
+    this.modeBusyRequests.length = 0
     ++this.connectionEpoch
+    this.confirmedSelection = null
+    ++this.selectionRevision
+    // Do not block shutdown on disk. connect() drains this same queue first.
+    const cancelled = this.pendingSelection
+    if (cancelled) {
+      void this.queueSelectionWrite(() => this.restoreIntent(cancelled.revision))
+        .catch(error => getLogger().error({ error }, 'Cancelled selection rollback failed'))
+    }
+  }
+
+  async disconnect(): Promise<void> {
+    this.cancelSelection()
+    this.profileListener?.(null)
     if (this.disconnectLock) return  // already disconnecting
     this.disconnectLock = true
     try {
@@ -702,26 +933,91 @@ export class RuntimeServiceImpl implements RuntimeService {
     await this.connect()
   }
 
-  getStatus(): VPNStatus {
+  getStatus(): WindowsVpnStatus {
     const state = this.manager.getState()
     const health = this.manager.getHealth()
+    const unknown = state === 'running' && this.manager.isSelectionUnconfirmed?.()
     return {
       ...INITIAL_VPN_STATUS,
+      modeAuthority: this.modeAuthority(),
+      ...(this.modeBusyRequests.length ? { modeBusyRequests: [...this.modeBusyRequests] } : {}),
+      ...(this.modeUpdate?.requestId && this.modeUpdate.epoch === this.connectionEpoch &&
+        this.modeUpdate.revision === this.modeRevision && !unknown
+        ? { modeRequestId: this.modeUpdate.requestId } : {}),
+      selection: {
+        sequence: ++this.statusSequence,
+        ...(unknown ? { unconfirmed: true as const } : {}),
+        target: !unknown && state === 'running' && this.confirmedSelection?.revision === this.selectionRevision
+          ? this.confirmedSelection.target : null,
+      },
       state: engineStateToVpnState(state),
       mode: this.currentMode,
       connectedAt: this.connectedAt,
       lastError: this.lastError,
-      ...(this.activeProxy ? { activeProxy: this.activeProxy } : {}),
+      ...(!unknown && this.activeProxy ? { activeProxy: this.activeProxy } : {}),
       ...(health.checkedAt ? { engineHealthScore: computeHealthScore(health) } : {}),
     }
   }
 
-  async setMode(mode: VPNMode): Promise<void> {
+  async setMode(mode: VPNMode, requestId?: string, onAdmit?: (owner: ModeAuthority) => void): Promise<void> {
+    // A restart's temporary idle state must not admit a disconnected settings write.
+    if (this.modeUpdate?.epoch === this.connectionEpoch && this.manager.getState() !== 'running') {
+      // The refusal may reach the renderer later than the accepted command's receipt.
+      if (requestId) {
+        if (this.modeBusyRequests.length >= 32) this.modeBusyRequests.shift()
+        this.modeBusyRequests.push(requestId)
+      }
+      throw Object.assign(new Error('Режим меняется. Дождитесь завершения переподключения.'), { code: 'MODE_BUSY' })
+    }
+    const admit = () => {
+      this.modeBusyRequests.length = 0
+      ++this.admission
+      this.admittedRequest = requestId
+      onAdmit?.(this.modeAuthority())
+    }
+    if (this.manager.isSelectionUnconfirmed?.()) throw this.selectionError()
+    if (this.manager.supportsSelectionConfirmation?.() && this.manager.getState() === 'running') {
+      // Serialize the entire change with selection. A queued mode must never leak
+      // into an earlier selection's profile or be saved before engine acceptance.
+      const epoch = this.connectionEpoch
+      const version = this.modeRevision
+      const checkOwner = () => {
+        if (this.manager.isSelectionUnconfirmed?.()) throw this.selectionError()
+        if (epoch !== this.connectionEpoch || version !== this.modeRevision || this.manager.getState() !== 'running') {
+          throw new Error('Mode change superseded')
+        }
+      }
+      const operation = this.profileResolutionTail.then(async () => {
+        checkOwner()
+        admit()
+        await this.resolveAndApplyProfile('mode-change', epoch, { value: mode, revision: version, requestId })
+        checkOwner()
+        if (this.manager.getCurrentProfile()?.vpnMode !== mode) throw new Error('Mode change not applied')
+        let saved: AppSettings
+        try {
+          await this.setSettings({ vpnMode: mode })
+          saved = await this.waitForSettings()
+        } catch {
+          checkOwner()
+          throw this.modeSaveError()
+        }
+        checkOwner()
+        if (saved.vpnMode !== mode) throw new Error('Mode change superseded')
+      })
+      this.profileResolutionTail = operation.catch(() => undefined)
+      return operation
+    }
+
+    admit()
     const revision = ++this.modeRevision
     const epoch = this.connectionEpoch
     await this.setSettings({ vpnMode: mode })
     const settings = await this.waitForSettings()
-    if (revision !== this.modeRevision || epoch !== this.connectionEpoch) return
+    if (revision !== this.modeRevision || epoch !== this.connectionEpoch) {
+      if (onAdmit) throw new Error('Mode change superseded')
+      return
+    }
+    if (onAdmit && settings.vpnMode !== mode) throw new Error('Mode change superseded')
     this.currentMode = settings.vpnMode
 
     if (this.manager.getState() === 'running') {
@@ -740,7 +1036,8 @@ export class RuntimeServiceImpl implements RuntimeService {
     const state = this.manager.getState()
     const health = this.manager.getHealth()
 
-    let activeProxy: string | null = this.activeProxy
+    const unknown = this.manager.isSelectionUnconfirmed?.()
+    let activeProxy: string | null = unknown ? null : this.activeProxy
     let proxyCount = 0
 
     if (state === 'running' && health.apiResponding && this.apiSecret) {
@@ -756,7 +1053,7 @@ export class RuntimeServiceImpl implements RuntimeService {
           )
           if (!res.ok) continue
           const data = await res.json() as { now?: string; all?: string[] }
-          if (data.now) activeProxy = data.now
+          if (!unknown && data.now) activeProxy = data.now
           if (data.all) proxyCount = data.all.length
           break
         } catch { /* try next */ }
@@ -788,7 +1085,7 @@ export class RuntimeServiceImpl implements RuntimeService {
     const apiUrl = state === 'running' ? `http://127.0.0.1:${this.apiPort}` : undefined
 
     if (epoch !== this.connectionEpoch || selectionRevision !== this.selectionRevision ||
-      state !== this.manager.getState() || profileHash !== this.manager.getCurrentProfileHash()) return null
+      unknown !== this.manager.isSelectionUnconfirmed?.() || state !== this.manager.getState() || profileHash !== this.manager.getCurrentProfileHash()) return null
 
     return {
       engineState: state,
@@ -819,57 +1116,74 @@ export class RuntimeServiceImpl implements RuntimeService {
     return this.manager.probeLatency(tag, testUrl, timeoutMs)
   }
 
-  async setSelectedProxy(proxyName: string): Promise<void> {
+  private recordAppliedSelection(revision: number, target: string): void {
+    ++this.discoveryRevision
+    this.confirmedSelection = { revision, target }
+    this.activeProxy = target === AUTO_GROUP ? null : target
+  }
+
+  async setSelectedProxy(proxyName: string): Promise<ProxySelectionOutcome> {
     if (this.manager.getState() !== 'running') {
       throw new Error('Cannot change proxy: VPN is not running')
     }
 
+    if (this.manager.isSelectionUnconfirmed?.()) throw this.selectionError()
+
     // Persist intent before queueing the engine mutation so a concurrent refresh
     // cannot rebuild from a stale observed leaf. AUTO remains the desired group.
-    const previousProxy = this.getSettings().selectedProxy ?? null
     const selection = ++this.selectionRevision
     const epoch = this.connectionEpoch
-    await this.setSettings({ selectedProxy: proxyName })
-    await this.waitForSettings()
+    await this.queueSelectionWrite(async () => {
+      if (selection !== this.selectionRevision || epoch !== this.connectionEpoch) return
+      await this.saveIntent(selection, proxyName)
+    })
     if (selection !== this.selectionRevision || epoch !== this.connectionEpoch ||
-      this.manager.getState() !== 'running') return
+      this.manager.getState() !== 'running' || !this.ownsSelection(selection)) return 'superseded'
     try {
       await this.applyDesiredProfile('proxy-change')
+      if (epoch !== this.connectionEpoch || this.manager.getState() !== 'running') return 'superseded'
+      const saved = this.getSettings().selectedProxy
+      const applied = this.manager.getCurrentProfile()?.selectedProxy
+      if (selection !== this.selectionRevision || !this.ownsSelection(selection)) {
+        return this.confirmedSelection?.fallbackFrom === selection && this.selectionRevision === selection + 1 &&
+          saved === AUTO_GROUP && applied === AUTO_GROUP ? 'auto' : 'superseded'
+      }
+      if (applied !== proxyName || this.confirmedSelection?.revision !== selection ||
+        this.confirmedSelection.target !== proxyName) {
+        throw new Error('Служба не подтвердила выбор сервера.')
+      }
     } catch (error) {
-      // MihomoEngine has already restored its previous applied profile. Restore
-      // the persisted intent as well; otherwise the rejected node poisons every
-      // later mode/subscription refresh and the UI lies after restart.
-      if (selection === this.selectionRevision && epoch === this.connectionEpoch &&
-        this.manager.getState() === 'running' && this.getSettings().selectedProxy === proxyName) {
-        try {
-          await this.setSettings({ selectedProxy: previousProxy })
-          await this.waitForSettings()
-        } catch (rollbackError) {
-          getLogger().error({ rollbackError }, 'Proxy selection settings rollback failed')
-          throw new Error('Proxy selection failed and its saved setting could not be restored')
-        }
+      try {
+        await this.queueSelectionWrite(async () => {
+          if (selection === this.selectionRevision && epoch === this.connectionEpoch) {
+            await this.restoreIntent(selection)
+          }
+        })
+      } catch (rollbackError) {
+        getLogger().error({ rollbackError }, 'Proxy selection settings rollback failed')
+        throw new Error('Proxy selection failed and its saved setting could not be restored')
       }
       throw error
     }
-    if (selection !== this.selectionRevision || epoch !== this.connectionEpoch ||
-      this.manager.getState() !== 'running' || this.getSettings().selectedProxy !== proxyName) return
-    if (proxyName === AUTO_GROUP) {
-      this.activeProxy = null
-      void this.refreshActiveProxy().catch(() => undefined)
-    } else {
-      this.activeProxy = proxyName
-    }
+    this.pendingSelection = null
+    if (proxyName === AUTO_GROUP) void this.refreshActiveProxy().catch(() => undefined)
     sendToRenderer(IpcChannel.EVENT_VPN_STATUS, this.getStatus())
-    sendToRenderer(IpcChannel.EVENT_PROXY_CHANGED, proxyName)
     sendToRenderer(IpcChannel.EVENT_RUNTIME_EVENT,
       makeEvent('proxy.selected', 'info', `Proxy changed to: ${proxyName}`))
+    return 'applied'
   }
 
   // Called by SubscriptionsHandler after add/update/remove/refresh while VPN is running.
   // Triggers a hot-reload through manager.updateProfile so the engine picks up the
   // newly aggregated YAML. No-op when disconnected.
   async notifySubscriptionsChanged(reason: ConfigUpdateReason = 'manual-subscription-refresh'): Promise<void> {
-    if (reason === 'profile-apply') { ++this.selectionRevision; ++this.modeRevision }
+    if (reason === 'profile-apply') {
+      ++this.selectionRevision
+      ++this.modeRevision
+      ++this.admission
+      this.admittedRequest = undefined
+      this.modeBusyRequests.length = 0
+    }
     if (this.manager.getState() !== 'running') return
     const log = getLogger()
     try {
@@ -964,7 +1278,7 @@ export class RuntimeServiceImpl implements RuntimeService {
   }
 
   dispose(): Promise<void> {
-    ++this.connectionEpoch
+    this.cancelSelection()
     return this.manager.dispose()
   }
 }

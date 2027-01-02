@@ -9,13 +9,15 @@ so ordinary application builds do not need Go, gomobile, or the Android NDK.
 | Property | Value |
 | --- | --- |
 | Source | [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo) tag `v1.19.30`, commit `ac017cdd246ce8bd547653d927e7bf77d7ee73d5`, plus owned patches in `patches/mihomo` |
-| SHA-256 | `66877689dc73edf5dbabf289f1bbd1240e73c00f4e95c61d10bc3f253f4e7424` |
-| Go | `1.26.3` (`GOTOOLCHAIN=go1.26.3+auto`) |
-| gomobile / gobind | `golang.org/x/mobile@v0.0.0-20260529142300-ecb4cd65260a` |
+| Embedded version | `v1.19.30-slave.7-xray` |
+| SHA-256 | `d06ff20306ccc255f36248e9cbb80cc59ac96460cf5daa9046aff2e2e50d503d` |
+| Go | `1.27.3` (verified in the shipped ARM64 library's build info) |
+| gomobile / gobind | `golang.org/x/mobile@v0.0.0-20261011034528-197770444867` |
+| Embedded Xray | `v1.260327.1-0.20261109052709-676eaf66f8f0`, used for TCP FinalMask and eligible VLESS REALITY transports |
 | Android toolchain | JDK 21, NDK `26.1.10909125`, minimum API 21 |
-| Build tags | `cmfa,with_gvisor` |
+| Build tags | `cmfa,with_gvisor,xray` |
 | Targets | `arm64-v8a`, `armeabi-v7a` |
-| Size | 36,840,603 bytes (35.13 MiB) |
+| Size | 54,315,046 bytes (51.80 MiB) |
 | License | GPL-3.0 (inherited from Mihomo) |
 
 The generated Java package is `com.slavevpn.clash.clashbox`. Its exported
@@ -23,6 +25,8 @@ The generated Java package is `com.slavevpn.clash.clashbox`. Its exported
 `apps/android/sample-native/SlaveVpnPlugin/ClashBridge.kt`.
 
 ## Rebuild
+
+The SHA-256 of this dev candidate is checked by `scripts/validate-android-core.mjs` and the Android CI workflow.
 
 Clone the exact upstream tag into any clean directory:
 
@@ -34,7 +38,9 @@ Then run the checked build from the monorepo root:
 
 ```powershell
 pwsh apps/android/clashbox-src/build-clashbox.ps1 `
-  -MihomoSource E:\path\to\mihomo-v1.19.30
+  -MihomoSource E:\path\to\mihomo-v1.19.30 `
+  -Candidate -EmbeddedXray `
+  -OutputPath E:\SlaveApps\tmp\clashbox-rebuilt-candidate.aar
 ```
 
 Tool locations can be supplied with the script parameters or the
@@ -45,11 +51,17 @@ The script refuses a dirty checkout, a different tag or commit, unpinned
 gomobile tools, or the wrong Go toolchain. It exports the verified commit to a
 stable temporary path, applies the reviewed patches, fixes the embedded
 version/build time, uses `-trimpath` and an empty Go build ID, validates both
-Android ABIs and the complete Java API, and only then replaces the committed
-AAR. The caller's source checkout is never modified. Two independent clean
-checkouts must produce the SHA-256 above.
+Android ABIs and the complete Java API, and only then writes the
+AAR at the explicit candidate path. The caller's source checkout is never
+modified. Compare candidate build metadata, APIs and both ABIs before promotion;
+the reused Dev.2 artifact is the accepted reference for this release. A new
+two-build reproducibility check of the embedded-Xray recipe was not performed.
 
-Go 1.26 gomobile also requires `x/mobile/bind` to be recorded as a tool in the
+Without `-EmbeddedXray`, the script builds the older standalone `slave.4`
+variant. Do not replace the accepted AAR with that output: FinalMask support
+would be lost, and the release checksum guard will reject it.
+
+The gomobile build also requires `x/mobile/bind` to be recorded as a tool in the
 source module. The build adds the exact revision used by the pinned gomobile and
 gobind executables only to the exported temporary module.
 

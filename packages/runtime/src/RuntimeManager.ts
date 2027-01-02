@@ -11,6 +11,10 @@ type EngineFactory = (engineType: EngineType) => VPNEngine
 export class RuntimeManager {
   private engine: VPNEngine | null = null
   private currentProfile: ConnectionProfile | null = null
+  // Engines retain the input and may change its selection during restart.
+  // Readers see only the last committed copy.
+  private engineProfile: ConnectionProfile | null = null
+  private reconnectRevision: number | null = null
   private reconnectAttempts = 0
   private reconnectAborted = false
   private disposed = false
@@ -47,20 +51,51 @@ export class RuntimeManager {
     })
   }
 
+  private publishProfile(input: ConnectionProfile): void {
+    const accepted = structuredClone(input)
+    const hash = fingerprintConnectionProfile(accepted)
+    this.engineProfile = input
+    this.currentProfile = accepted
+    this.appliedProfileHash = hash
+  }
+
   async connect(profile: ConnectionProfile): Promise<void> {
     this.requireEngine()
     this.connectionDesired = true
     this.reconnectAttempts = 0
     this.reconnectAborted = false
+    this.engine?.cancelStartup?.('replace')
     const revision = ++this.lifecycleRevision
     const snapshot = structuredClone(profile)
     await this.enqueue(async () => {
       if (revision !== this.lifecycleRevision || this.disposed) return
-      if (this.engine!.getState() === 'crashed') await this.engine!.stop('crashed')
+      if (this.engine!.getState() === 'crashed') {
+        // Retire the crashed restart target before cleanup can emit stopped
+        // or reject. The published last-known-good snapshot stays intact.
+        this.engineProfile = null
+        await this.engine!.stop('crashed')
+      }
       if (revision !== this.lifecycleRevision || this.disposed) return
-      await this.engine!.start(snapshot)
-      this.currentProfile = snapshot
-      this.appliedProfileHash = fingerprintConnectionProfile(snapshot)
+      const previousEngineProfile = this.engineProfile
+      const wasRunning = this.engine!.getState() === 'running'
+      this.engineProfile = null
+      try {
+        await this.engine!.start(snapshot)
+      } catch (error) {
+        // A running engine rejects another start before replacing its input.
+        // Retain its last known reference only if it is still running.
+        if (wasRunning && this.engine!.getState() === 'running') {
+          this.engineProfile = previousEngineProfile
+        }
+        throw error
+      }
+      // The serialized engine has accepted this input even if its caller was
+      // retired. Keep the physical reference separate from public ownership.
+      this.engineProfile = snapshot
+      // start may finish after another connect, disconnect or dispose has
+      // already retired its lifecycle. Only the current owner may publish.
+      if (revision !== this.lifecycleRevision || this.disposed) return
+      this.publishProfile(snapshot)
     })
   }
 
@@ -69,8 +104,10 @@ export class RuntimeManager {
     this.reconnectAborted = true
     this.reconnectAttempts = 0
     ++this.lifecycleRevision
+    this.engine?.cancelStartup?.('stop')
     await this.enqueue(async () => {
       await this.engine?.stop(reason)
+      this.engineProfile = null
       this.currentProfile = null
       this.appliedProfileHash = null
     })
@@ -83,13 +120,34 @@ export class RuntimeManager {
     const revision = this.lifecycleRevision
     return this.enqueue(async () => {
       if (revision !== this.lifecycleRevision || this.disposed) return 'none' as const
-      if (this.appliedProfileHash === nextHash) return 'none' as const
+      if (this.isSelectionUnconfirmed()) throw new Error('Selection unconfirmed')
+      const retained = this.engineProfile
+      const retainedMatches = retained !== null && fingerprintConnectionProfile(retained) === nextHash
+      if (this.appliedProfileHash === nextHash && retainedMatches) return 'none' as const
       const result = await this.engine!.updateProfile(snapshot)
+      // Both implemented engines return 'none' before replacing a semantically
+      // identical input. Otherwise they retain the accepted update input.
+      const acceptedInput = result === 'none' && retainedMatches ? retained! : snapshot
+      this.engineProfile = acceptedInput
+      // The engine may have completed a reload, but a retired lifecycle must
+      // not publish that result as the current profile or a current reload.
+      // Use the existing stale-operation sentinel, not a native ACK.
+      if (revision !== this.lifecycleRevision || this.disposed) {
+        if (result === 'hot') this.engine!.markSelectionUnconfirmed?.()
+        return 'none' as const
+      }
       // Only advance the last-known-good profile after the engine accepted it.
-      this.currentProfile = snapshot
-      this.appliedProfileHash = nextHash
+      this.publishProfile(acceptedInput)
       return result
     })
+  }
+
+  supportsSelectionConfirmation(): boolean {
+    return typeof this.engine?.isSelectionUnconfirmed === 'function'
+  }
+
+  isSelectionUnconfirmed(): boolean {
+    return this.engine?.isSelectionUnconfirmed?.() === true
   }
 
   getCurrentProfile(): ConnectionProfile | null {
@@ -138,9 +196,11 @@ export class RuntimeManager {
     this.disposed = true
     this.reconnectAborted = true
     ++this.lifecycleRevision
+    this.engine?.cancelStartup?.('stop')
     await this.enqueue(async () => {
       await this.engine?.dispose()
       this.engine = null
+      this.engineProfile = null
       this.currentProfile = null
       this.appliedProfileHash = null
     })
@@ -150,29 +210,38 @@ export class RuntimeManager {
     const revision = this.lifecycleRevision
     const maxAttempts = VPN.RECONNECT_ATTEMPTS
 
-    if (this.reconnectAttempts >= maxAttempts) {
-      // Exhausted reconnect budget; leave engine in current state.
-      // User must manually reconnect.
-      return
-    }
-
-    this.reconnectAttempts++
-    const delayMs = Math.min(1_000 * Math.pow(2, this.reconnectAttempts - 1), 30_000)
-
-    await sleep(delayMs)
-
-    if (revision !== this.lifecycleRevision || this.disposed || this.reconnectAborted || !this.currentProfile) return
-
+    if (this.reconnectRevision === revision) return
+    this.reconnectRevision = revision
+    const ownsRestart = () => revision === this.lifecycleRevision && !this.disposed && !this.reconnectAborted
     try {
-      await this.enqueue(async () => {
-        if (revision !== this.lifecycleRevision || this.disposed || this.reconnectAborted) return
-        await this.engine!.restart('crashed')
-      })
-      this.reconnectAttempts = 0
-    } catch {
-      if (revision === this.lifecycleRevision && !this.disposed && !this.reconnectAborted) {
-        void this.scheduleReconnect()
+      while (ownsRestart() && this.reconnectAttempts < maxAttempts) {
+        this.reconnectAttempts++
+        const delayMs = Math.min(1_000 * Math.pow(2, this.reconnectAttempts - 1), 30_000)
+        await sleep(delayMs)
+        if (!ownsRestart()) return
+
+        try {
+          await this.enqueue(async () => {
+            if (!ownsRestart() || !this.engineProfile) return
+            // Manual recovery may have completed while a stop signal was queued.
+            if (this.engine!.getState() === 'running') {
+              this.reconnectAttempts = 0
+              return
+            }
+            const input = this.engineProfile
+            await this.engine!.restart('crashed')
+            if (!ownsRestart()) return
+            if (this.engine!.getState() !== 'running') throw new Error('Restart did not reach running')
+            this.publishProfile(input)
+            this.reconnectAttempts = 0
+          })
+          return
+        } catch {
+          // A failed attempt keeps the published snapshot and consumes its slot.
+        }
       }
+    } finally {
+      if (this.reconnectRevision === revision) this.reconnectRevision = null
     }
   }
 

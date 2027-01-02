@@ -152,6 +152,7 @@ export interface AppSettings {
   // above scenario rules. See CustomRoutingRule.
   customRoutingRules: CustomRoutingRule[]
   utlsFingerprint: UtlsFingerprintName
+  nodeFingerprints?: Record<string, string>
 }
 
 export type SplitTunnelMode = 'off' | 'include' | 'exclude'

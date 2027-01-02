@@ -52,6 +52,7 @@ export const CabinetAutopaySchema = z.object({
 })
 
 export const VpnSetModeSchema = z.object({
+  requestId: z.string().uuid().optional(),
   mode: z.enum(['full', 'bypass', 'blocked', 'split', 'custom']),
 })
 
@@ -83,6 +84,8 @@ export const SettingsSetSchema = z
     balancerMode: z.enum(['latency', 'stability', 'balanced', 'manual']).optional(),
     autoSelectProxy: z.boolean().optional(),
     selectedProxy: z.string().nullable().optional(),
+    utlsFingerprint: z.enum(['randomized', 'random', 'chrome', 'firefox', 'safari', 'edge', 'ios', 'android', '360', 'qq']).optional(),
+    nodeFingerprints: z.record(z.string().min(1).max(512), z.enum(['chrome', 'firefox', 'safari', 'edge', 'ios', 'android', '360', 'qq'])).optional(),
     splitProcessList: z.array(z.string()).optional(),
     enabledScenarios: z.array(z.string()).optional(),
     // «Свои правила» — user per-domain routing overrides. Domain length per

@@ -13,6 +13,7 @@ import { Input } from '../components/ui/input'
 import { Segmented } from '../components/ui/segmented'
 import { LoadingState, EmptyState } from '../components/ui/states'
 import { cn } from '../lib/utils'
+import { hasStoredRoutingDomainRule, parseCustomRuleDomainInput } from '../lib/domain-input'
 import { useVpnStore } from '../stores/vpn.store'
 import { useUIStore } from '../stores/ui.store'
 import { rulesApi, routingApi, settingsApi } from '../lib/api'
@@ -636,20 +637,6 @@ const RULE_ACTION_BADGE: Record<CustomRoutingRuleInfo['action'], { tone: 'ok' | 
   reject: { tone: 'bad',    label: 'блокируется' },
 }
 
-// Normalize pasted input: strip scheme/path/port, lowercase. Accepts IDN (рф).
-function normalizeDomainInput(raw: string): string {
-  let s = raw.trim().toLowerCase()
-  s = s.replace(/^[a-z]+:\/\//, '')       // scheme
-  s = s.split('/')[0] ?? s                // path
-  s = s.split(':')[0] ?? s                // port
-  s = s.replace(/^\*\./, '')              // *.example.com → example.com (suffix covers it)
-  return s
-}
-
-function isValidDomain(s: string): boolean {
-  return /^[a-zа-яё0-9]([a-zа-яё0-9-]*[a-zа-яё0-9])?(\.[a-zа-яё0-9]([a-zа-яё0-9-]*[a-zа-яё0-9])?)+$/i.test(s)
-}
-
 function UserRulesSection() {
   const { notify } = useUIStore()
   const { status, setMode } = useVpnStore()
@@ -691,12 +678,12 @@ function UserRulesSection() {
   }
 
   const handleAdd = async () => {
-    const d = normalizeDomainInput(domain)
-    if (!isValidDomain(d)) {
+    const d = parseCustomRuleDomainInput(domain, matchType)
+    if (d === null) {
       notify({ type: 'warning', title: 'Неверный домен', message: 'Пример: example.com или сайт.рф' })
       return
     }
-    if (rules.some(r => r.domain === d && r.matchType === matchType)) {
+    if (hasStoredRoutingDomainRule(rules, d, matchType)) {
       notify({ type: 'warning', title: 'Уже есть', message: `Правило для ${d} уже добавлено` })
       return
     }

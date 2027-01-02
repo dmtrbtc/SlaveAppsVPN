@@ -1,7 +1,7 @@
 import { useCallback } from 'react'
 import { motion, AnimatePresence, useReducedMotion } from 'framer-motion'
 import { Shield } from 'lucide-react'
-import type { VPNConnectionState } from '@slave-vpn/shared'
+import type { VPNConnectionState, VPNStatus } from '@slave-vpn/shared'
 import { cn } from '../../lib/utils'
 
 const STATE_LABELS: Record<VPNConnectionState, string> = {
@@ -36,18 +36,20 @@ const ANIMATED_STATES: VPNConnectionState[] = ['connecting', 'connected', 'recon
 
 interface AuroraOrbProps {
   state: VPNConnectionState
+  networkRecovery?: VPNStatus['networkRecovery']
   onToggle: () => void
   size?: number
   className?: string
 }
 
-export function AuroraOrb({ state, onToggle, size = 240, className }: AuroraOrbProps) {
+export function AuroraOrb({ state, networkRecovery, onToggle, size = 240, className }: AuroraOrbProps) {
   const prefersReducedMotion = useReducedMotion()
   const isAnimated = ANIMATED_STATES.includes(state) && !prefersReducedMotion
-  const isClickable = state !== 'connecting' && state !== 'disconnecting' && state !== 'reconnecting'
+  const isClickable = Boolean(networkRecovery) || (state !== 'connecting' && state !== 'disconnecting' && state !== 'reconnecting')
 
   const { from, to, glow } = STATE_GRADIENT[state]
-  const label = STATE_LABELS[state]
+  const label = networkRecovery === 'waiting' ? 'Ожидание сети' :
+    networkRecovery === 'reconnecting' ? 'Переподключение...' : STATE_LABELS[state]
 
   const handleClick = useCallback(() => {
     if (isClickable) onToggle()
@@ -122,7 +124,7 @@ export function AuroraOrb({ state, onToggle, size = 240, className }: AuroraOrbP
         } : { duration: 0.4 }}
         whileHover={isClickable && !prefersReducedMotion ? { scale: 1.03 } : {}}
         whileTap={isClickable && !prefersReducedMotion ? { scale: 0.97 } : {}}
-        aria-label={label}
+        aria-label={networkRecovery ? 'Отключить VPN' : label}
       >
         {/* Gradient disc */}
         <div
@@ -169,14 +171,14 @@ export function AuroraOrb({ state, onToggle, size = 240, className }: AuroraOrbP
                 style={{ width: size * 0.133, height: size * 0.133 }}
                 strokeWidth={2}
               />
-              <span
-                className="text-white font-semibold text-center leading-tight drop-shadow-sm select-none"
-                style={{ fontSize: size * 0.058 }}
-              >
-                {label}
-              </span>
             </motion.div>
           </AnimatePresence>
+          <span
+            className="text-white font-semibold text-center leading-tight drop-shadow-sm select-none"
+            style={{ fontSize: size * 0.058 }}
+          >
+            {label}
+          </span>
         </div>
       </motion.button>
     </div>

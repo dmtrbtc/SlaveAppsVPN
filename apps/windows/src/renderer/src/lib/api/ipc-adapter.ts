@@ -2,6 +2,7 @@ import type {
   SlaveVPNBridge,
   UpdateSetChannelPayload,
   UpdateCheckRequest,
+  VpnSetModePayload,
   VpnSetProxyPayload,
   BalancerSetEnabledPayload,
   BalancerSetModePayload,
@@ -121,8 +122,12 @@ export const vpnApi = {
     unwrap(requireBridge().vpn.disconnect()),
   getStatus: () =>
     unwrap(requireBridge().vpn.getStatus()),
-  setMode: (mode: Parameters<SlaveVPNBridge['vpn']['setMode']>[0]['mode']) =>
-    unwrap(requireBridge().vpn.setMode({ mode })),
+  setMode: (mode: Parameters<SlaveVPNBridge['vpn']['setMode']>[0]['mode'], requestId?: string) =>
+    unwrap(requireBridge().vpn.setMode({ mode, ...(requestId ? { requestId } : {}) })),
+  // Preserve the typed receipt on both IPC branches, keeping the usual transport timeout.
+  requestMode: (mode: VpnSetModePayload['mode'], requestId: string) =>
+    unwrap<Awaited<ReturnType<SlaveVPNBridge['vpn']['setMode']>>>(
+      requireBridge().vpn.setMode({ mode, requestId }).then(data => ({ ok: true as const, data }))),
   getConnectivity: () =>
     unwrap(requireBridge().vpn.getConnectivity()),
   setProxy: (payload: VpnSetProxyPayload) =>

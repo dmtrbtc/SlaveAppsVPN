@@ -4,6 +4,68 @@
 
 ## [Unreleased]
 
+- Local stabilization work (2027-01-01): connection ownership, recovery and restart checks; node latency, TUN diagnostics, startup deadlines, confirmed process termination and additional lifecycle test registration. Latest local source-only selected gate 408/408, four noEmit checks; real VPN/native devices, compiled release build and GitHub CI not verified. These changes are not a published stable release.
+
+## [0.3.1-dev.5] — 2026-12-03
+
+- Improved Android navigation, subscription management, availability checks and VPN recovery feedback.
+
+## [0.3.1-dev.3] — 2026-11-22
+
+### Fixed
+
+- Android: improve connection recovery when switching between Wi-Fi and mobile data.
+- Android: improve VPN startup and user-initiated disconnection.
+- Improve subscription loading and processing reliability.
+
+
+## [0.3.1-dev.2] — 2026-11-14
+
+- Android and Windows: support current Xray VLESS REALITY configurations and per-node TLS fingerprints.
+- Android: discover carrier NAT64 prefixes for IPv4 proxy destinations.
+- Android and Windows: route TCP FinalMask profiles through Xray and preserve XHTTP options during import.
+
+## [0.3.1-dev.1] — 2026-10-12
+
+### Fixed
+
+- Android: drastically reduced battery drain while connected. All renderer
+  polling loops (status/traffic/logs/connections, the dashboard intervals and
+  the 15s tunnel health probe) now stop while the app is backgrounded or the
+  screen is off, and resume instantly on foreground. The status-bar
+  notification no longer rebuilds itself every 2 seconds around the clock —
+  live ↓/↑ speed updates run only while the screen is on, and the launcher
+  icon is rasterized once instead of on every refresh.
+- Android: the mihomo core config now uses a 30s TCP keep-alive (was 15s —
+  probed every socket constantly, keeping the cellular modem awake) and a
+  `warning` log level (was `info` — every connection open/close was forwarded
+  across the native bridge). Desktop keeps the previous values. Auto
+  url-test / balance health-check intervals are unchanged (Telegram reconnect
+  speed preserved).
+
+- A VLESS REALITY link with a damaged `pqv` (the ML-DSA-65 verify key, e.g.
+  truncated to 2601 instead of 2603 characters in transit) no longer aborts
+  the whole engine config load — the generator strips the damaged
+  verification key for that node, keeps classical REALITY authentication
+  (public-key/short-id) plus the hybrid ML-KEM share, and reports the node
+  through a `proxy.mldsa65_sanitized` event (Windows) or a compile warning
+  (Android). Verified end-to-end with the field-damaged Orel666 links:
+  official Xray 26.9.30 rejects their `pqv` at config load, and a server with
+  `mldsa65Seed` accepts our client without the verification key.
+- Clipboard import now warns when a pasted key carries a damaged `pqv`
+  (Windows suggestion banner and the Android clipboard detector).
+- Node quarantine events distinguish dial-level silence ("сервер узла не
+  отвечает — со стороны приложения ошибок нет") from REALITY protocol errors.
+
+### Changed
+
+- Mihomo patch 0001 degrades a malformed `mldsa65-verify` to plain
+  verification for that node instead of rejecting the whole config (takes
+  effect with the next core rebuild; the generator-side sanitize already
+  covers shipped binaries).
+- `download-binaries.mjs` no longer silently overwrites a locally patched
+  `mihomo.exe` with the stock upstream binary; `--force-stock-mihomo` opts in.
+
 ## [0.3.0] — 2026-09-25
 
 Stable release consolidating the 0.2.41-dev line (dev.1–dev.21) and the
